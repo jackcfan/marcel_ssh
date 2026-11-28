@@ -1070,7 +1070,7 @@ export default function ConnectionList() {
                           key={conn.id}
                           data-conn-id={conn.id}
                           style={{ ...shiftStyle(rowOffset(conn)), ...reveal.style }}
-                          onClick={() => {
+                          onDoubleClick={() => {
                             // 拖拽松手后的合成点击要忽略，否则一拖就顺带连上了
                             if (Date.now() < suppressClickUntilRef.current) return;
                             handleConnect(conn);

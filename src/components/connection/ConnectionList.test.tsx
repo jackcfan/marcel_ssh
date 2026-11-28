@@ -111,16 +111,16 @@ function render() {
   });
 }
 
-/** 连接行的点击（行是列表里唯一带 data-conn-id 的按钮）。 */
-async function clickRow(name: string) {
+/** 连接行的双击打开（行是列表里唯一带 data-conn-id 的按钮）。 */
+async function doubleClickRow(name: string) {
   const row = Array.from(document.querySelectorAll<HTMLButtonElement>('[data-conn-id]')).find(
     (el) => el.textContent?.includes(name),
   );
   if (!row) throw new Error(`找不到连接行：${name}`);
   await act(async () => {
-    row.click();
+    row.dispatchEvent(new MouseEvent('dblclick', { bubbles: true }));
   });
-  // handleConnect 是 async 且由 onClick 直接调用，多让出一拍把 catch 走完
+  // handleConnect 是 async 且由 onDoubleClick 直接调用，多让出一拍把 catch 走完
   await act(async () => {});
 }
 
@@ -205,7 +205,7 @@ describe('已保存密码被拒后重新追问', () => {
     mocks.connectWithSavedPassword.mockRejectedValue(keyAuthError('rejected'));
 
     render();
-    await clickRow('生产机');
+    await doubleClickRow('生产机');
 
     expect(mocks.connectWithSavedPassword).toHaveBeenCalledTimes(1);
     expect(mocks.prompt).toHaveBeenCalledTimes(1);
@@ -219,7 +219,7 @@ describe('已保存密码被拒后重新追问', () => {
     mocks.connectWithSavedPassword.mockRejectedValue(keyAuthError('rejected'));
 
     render();
-    await clickRow('生产机');
+    await doubleClickRow('生产机');
     const asked = mocks.prompt.mock.calls[0][0] as {
       onSubmit: (password: string) => Promise<void>;
     };
@@ -243,7 +243,7 @@ describe('已保存密码被拒后重新追问', () => {
     });
 
     render();
-    await clickRow('生产机');
+    await doubleClickRow('生产机');
 
     expect(mocks.prompt).not.toHaveBeenCalled();
     expect(mocks.savePassword).not.toHaveBeenCalled();
@@ -253,7 +253,7 @@ describe('已保存密码被拒后重新追问', () => {
     mocks.connectWithSavedPassword.mockRejectedValue(keyAuthError('key_missing_from_store'));
 
     render();
-    await clickRow('生产机');
+    await doubleClickRow('生产机');
 
     expect(mocks.prompt).not.toHaveBeenCalled();
   });
@@ -269,7 +269,7 @@ describe('密码框文案走隐私模式口径', () => {
     mocks.connectWithSavedPassword.mockRejectedValue(keyAuthError('rejected'));
 
     render();
-    await clickRow('生产机');
+    await doubleClickRow('生产机');
 
     const asked = mocks.prompt.mock.calls[0][0] as { description: string };
     expect(asked.description).toContain('root@***:****');
@@ -285,7 +285,7 @@ describe('密码框文案走隐私模式口径', () => {
     );
 
     render();
-    await clickRow('密钥机');
+    await doubleClickRow('密钥机');
 
     expect(mocks.prompt).toHaveBeenCalledTimes(1);
     const asked = mocks.prompt.mock.calls[0][0] as { title: string; description: string };
@@ -302,7 +302,7 @@ describe('密码框文案走隐私模式口径', () => {
     );
 
     render();
-    await clickRow('密钥机');
+    await doubleClickRow('密钥机');
 
     const asked = mocks.prompt.mock.calls[0][0] as { description: string };
     expect(asked.description).toContain('deploy@10.0.0.2:2222');
@@ -330,7 +330,7 @@ describe('密钥链写入失败要出声', () => {
     });
 
     render();
-    await clickRow('生产机');
+    await doubleClickRow('生产机');
     const asked = mocks.prompt.mock.calls[0][0] as {
       onSubmit: (password: string) => Promise<void>;
     };
@@ -352,7 +352,7 @@ describe('密钥链写入失败要出声', () => {
     });
 
     render();
-    await clickRow('密钥机');
+    await doubleClickRow('密钥机');
     const asked = mocks.prompt.mock.calls[0][0] as {
       onSubmit: (passphrase: string) => Promise<void>;
     };
@@ -368,7 +368,7 @@ describe('密钥链写入失败要出声', () => {
     mocks.hasPassword.mockResolvedValue(false);
 
     render();
-    await clickRow('生产机');
+    await doubleClickRow('生产机');
     const asked = mocks.prompt.mock.calls[0][0] as {
       onSubmit: (password: string) => Promise<void>;
     };
