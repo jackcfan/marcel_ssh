@@ -440,10 +440,32 @@ class TerminalInstanceManager {
   setVisible(sessionId: string, visible: boolean) {
     const instance = this.instances.get(sessionId);
     if (!instance) return;
-    if (instance.visible && !visible) instance.hiddenSince = Date.now();
+    const wasVisible = instance.visible;
+    if (wasVisible && !visible) instance.hiddenSince = Date.now();
     instance.visible = visible;
     instance.container.style.display = visible ? 'block' : 'none';
     if (visible && instance.sleep) void this.wake(sessionId);
+    // 从隐藏切回可见且终端还醒着（非休眠）时，强制整屏重绘。xterm 的 WebGL 渲染器
+    // 在 display:none 期间可能被浏览器丢弃帧缓冲，而切回时 ResizeObserver 会跳过
+    // 0 尺寸、fit 在行列没变时也短路，没有任何事件触发重绘——乱码会一直留到真正
+    // resize 或选中文字。这里主动清一次字形图集并重绘，重新显示就是正确画面。
+    if (visible && !wasVisible && instance.terminal) this.repaintAfterShow(instance);
+  }
+
+  /** 整屏重绘一个已经醒着的终端（WebGL 清图集 + 核心层 refresh，兼顾 DOM 兜底渲染器）。 */
+  private repaintAfterShow(instance: TerminalInstance) {
+    const terminal = instance.terminal;
+    if (!terminal) return;
+    try {
+      instance.webglAddon?.clearTextureAtlas();
+    } catch {
+      // 图集已随上下文一起被释放，忽略即可，refresh 会兜底重绘
+    }
+    try {
+      terminal.refresh(0, terminal.rows - 1);
+    } catch {
+      // 实例可能正在销毁途中
+    }
   }
 
   /**

@@ -58,7 +58,11 @@ const h = vi.hoisted(() => {
       return { dispose() {} };
     }
     attachCustomKeyEventHandler() {}
-    refresh() {}
+    /** 每次 refresh 的区间，用来断言「切回可见时整屏重绘」。 */
+    refreshes: Array<{ start: number; end: number }> = [];
+    refresh(start: number, end: number) {
+      this.refreshes.push({ start, end });
+    }
     focus() {}
     reset() {
       this.content = '';
@@ -77,10 +81,13 @@ const h = vi.hoisted(() => {
     }
   }
   class Inert {
+    static clearTextureAtlasCalls = 0;
     activate() {}
     fit() {}
     dispose() {}
-    clearTextureAtlas() {}
+    clearTextureAtlas() {
+      Inert.clearTextureAtlasCalls++;
+    }
     onContextLoss() {
       return { dispose() {} };
     }
@@ -145,6 +152,7 @@ async function backgroundSession(id: string, content: string) {
 beforeEach(() => {
   mgr.destroyAll();
   FakeTerminal.all.length = 0;
+  h.Inert.clearTextureAtlasCalls = 0;
   h.handlers.clear();
   h.unsubscribed.length = 0;
 });
@@ -421,5 +429,47 @@ describe('定时扫描', () => {
     expect(mgr.isDormant('quiet')).toBe(true);
     expect(mgr.isDormant('chatty')).toBe(false); // 10 秒前刚有输出
     expect(mgr.isDormant('front')).toBe(false);
+  });
+});
+
+describe('切回可见时强制重绘', () => {
+  it('从隐藏切回可见时，整屏 refresh 并清一次 WebGL 图集', async () => {
+    await backgroundSession('s1', 'hello');
+    const term = lastTerm();
+    term.refreshes.length = 0;
+    h.Inert.clearTextureAtlasCalls = 0;
+
+    mgr.setVisible('s1', true);
+
+    expect(term.refreshes).toEqual([{ start: 0, end: term.rows - 1 }]);
+    expect(h.Inert.clearTextureAtlasCalls).toBe(1);
+  });
+
+  it('已可见时再 setVisible(true) 不重复重绘', async () => {
+    await backgroundSession('s1', 'hello');
+    const term = lastTerm();
+    mgr.setVisible('s1', true); // 首次切回触发重绘
+    term.refreshes.length = 0;
+    h.Inert.clearTextureAtlasCalls = 0;
+
+    mgr.setVisible('s1', true); // 已经可见，wasVisible=true，不再重绘
+
+    expect(term.refreshes).toEqual([]);
+    expect(h.Inert.clearTextureAtlasCalls).toBe(0);
+  });
+
+  it('休眠中的终端切回可见时不直接 refresh，交给 wake 重建新实例', async () => {
+    await backgroundSession('s1', 'AAA');
+    await mgr.hibernate('s1');
+    const dormantTerm = lastTerm();
+    dormantTerm.refreshes.length = 0;
+
+    mgr.setVisible('s1', true); // 触发 wake
+    await mgr.wake('s1');
+    await settle();
+
+    // 旧实例已释放，repaintAfterShow 应落在空 terminal 上直接跳过；新实例由快照写入重建
+    expect(dormantTerm.refreshes).toEqual([]);
+    expect(mgr.isDormant('s1')).toBe(false);
   });
 });
