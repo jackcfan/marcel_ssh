@@ -9,6 +9,9 @@
 //     桌面与 Android 共用；Android 由设置页开关启停，保活见前端 `mobileBridge` 的 hold。
 
 pub mod agent_task;
+pub mod approval_gate;
+#[cfg(windows)]
+pub mod approval_dialog;
 pub mod cli;
 pub mod external_executor;
 pub mod http_transport;
@@ -23,6 +26,7 @@ use std::sync::Arc;
 
 use crate::command_exec::CommandExecutionManager;
 use crate::config::connections::ConnectionStore;
+use crate::config::settings::AppSettings;
 use crate::data::JsonStore;
 use crate::error::AppError;
 use crate::SshManager;
@@ -65,6 +69,9 @@ pub struct McpServer {
     /// 配置目录：无头 agent 任务要从这里读 `settings.json` 并解析模型
     /// （见 [`agent_task::build_headless_llm`]）。缺了它就没有 `agent_task` 能力。
     pub config_dir: Option<PathBuf>,
+    /// 共享设置：命令/文件权限闸门从中现读「安全与审批」的策略与 MCP 权限模式。
+    /// `None` = 无设置（CLI 未加载 / 测试），此时不评估。
+    settings: Option<JsonStore<AppSettings>>,
 }
 
 impl McpServer {
@@ -79,6 +86,7 @@ impl McpServer {
             connection_store,
             command_exec: None,
             config_dir: None,
+            settings: None,
         }
     }
 
@@ -94,6 +102,7 @@ impl McpServer {
         connection_store: JsonStore<ConnectionStore>,
         command_exec: Arc<CommandExecutionManager>,
         config_dir: std::path::PathBuf,
+        settings: JsonStore<AppSettings>,
     ) -> Self {
         Self {
             config: McpServerConfig::default(),
@@ -101,6 +110,7 @@ impl McpServer {
             connection_store,
             command_exec: Some(command_exec),
             config_dir: Some(config_dir),
+            settings: Some(settings),
         }
     }
 
@@ -138,11 +148,18 @@ impl McpServer {
             AppError::Agent("MCP Server 未注入 command_exec，无法执行命令".into())
         })?;
 
-        let executor = Arc::new(external_executor::ExternalExecutor::new(
+        let mut executor = external_executor::ExternalExecutor::new(
             self.connection_store.clone(),
             command_exec,
             self.ssh_manager.clone(),
-        ));
+        );
+
+        if let Some(settings) = &self.settings {
+            executor = executor.with_approval_gate(Arc::new(approval_gate::McpApprovalGate::new(
+                settings.clone(),
+            )));
+        }
+        let executor = Arc::new(executor);
 
         Ok(match &self.config_dir {
             Some(dir) => tools::ToolRegistry::new_with_agent_tasks(executor, dir.clone()),

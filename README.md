@@ -59,7 +59,7 @@ _真实产品界面，使用脱敏示例数据。_
 - **Android**：在 **设置 → MCP 服务** 中开启，通过 HTTP 接入。
 
 > [!NOTE]
-> 外部 Agent 的调用不经过 Marcel 的命令审批与风险评估，执行与否由外部 Agent 负责。具体配置与使用边界见 [MCP Server 文档](docs/mcp-server.md)。
+> 外部 Agent 的命令会按你在「设置 → MCP 服务」里选定的权限模式（默认 **Agent**）做风险评估：危险命令一律拒绝，需要审批的命令在 MCP 下会被直接拦截。具体配置与使用边界见 [MCP Server 文档](docs/mcp-server.md)。
 
 ## 为什么选择 Marcel
 

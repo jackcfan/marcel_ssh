@@ -17,6 +17,7 @@ use std::sync::Arc;
 use crate::command_exec::CommandExecutionManager;
 use crate::config::connections::ConnectionStore;
 use crate::config::persist::JsonPersistable;
+use crate::config::settings::AppSettings;
 use crate::data::JsonStore;
 use crate::mcp_server::stdio_transport;
 use crate::mcp_server::{McpServer, McpServerConfig};
@@ -137,6 +138,18 @@ pub async fn run_mcp_server() -> Result<(), Box<dyn std::error::Error>> {
     server.command_exec = Some(command_exec);
     // 注入配置目录：无头 agent 任务要读它来解析模型与 API Key（`agent_task` 工具）
     server.config_dir = Some(config_dir.clone());
+    // 注入设置：命令/文件权限闸门从这现读「安全与审批」策略与 MCP 权限模式。
+    // 读不到时按默认（最严 Agent）处理，不让配置损坏把整个 MCP 服务拖垮。
+    let settings = AppSettings::load_from_path(&AppSettings::default_file(&config_dir)).unwrap_or_else(
+        |e| {
+            eprintln!(
+                "[Marcel SSH] 警告：读取设置失败（{}），MCP 权限按默认（最严 Agent）处理",
+                e
+            );
+            AppSettings::default()
+        },
+    );
+    server.settings = Some(JsonStore::new(&config_dir, settings, None));
 
     eprintln!(
         "[Marcel SSH] MCP Server ready: {} v{}",

@@ -143,6 +143,78 @@ impl<'de> Deserialize<'de> for CommandApprovalEngine {
     }
 }
 
+/// MCP server 对外部 agent 的命令权限采用哪个模式（复用「安全与审批」的 Agent / Plan / Auto 判定）。
+///
+/// 线上格式是与 TS 侧共享的三个小写字符串（`"agent"` / `"plan"` / `"auto"`），`Deserialize`
+/// 手写而不用 derive：**未知取值不能炸掉整个 settings.json**（未来版本改了模式语义后用户
+/// 回退到本版本时，派生实现会让整个配置文件解析失败），依据与 [`UpdateMode`] 那段注释同。
+/// 未知值按最保守的 `Agent`（最严）处理。
+#[derive(Debug, Clone, Copy, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "lowercase")]
+pub enum McpPermissionMode {
+    /// 复用 Agent 模式的权限：需要审批的操作（系统级命令 / 受保护路径 / sudo / 名单命中）在
+    /// 无头 MCP 下没有弹窗，会被拦截。
+    Agent,
+    /// 复用 Plan 模式的权限：默认折成 Auto（除非打开「Plan 模式也需要审批」）。
+    Plan,
+    /// 复用 Auto 模式的权限：全自主，只有 `Deny`（灾难性命令）一律拒绝。
+    Auto,
+}
+
+impl McpPermissionMode {
+    /// 折算成审批判定用的 [`crate::agent::task::AgentMode`]。`Plan` 在
+    /// `tool_dispatcher` 里还会按 `plan_mode_requires_approval` 再折一次，所以这里只做一对一映射。
+    pub fn to_agent_mode(self) -> crate::agent::task::AgentMode {
+        match self {
+            McpPermissionMode::Agent => crate::agent::task::AgentMode::Agent,
+            McpPermissionMode::Plan => crate::agent::task::AgentMode::Plan,
+            McpPermissionMode::Auto => crate::agent::task::AgentMode::Auto,
+        }
+    }
+
+    fn from_wire(raw: &str) -> Self {
+        match raw {
+            "agent" => McpPermissionMode::Agent,
+            "plan" => McpPermissionMode::Plan,
+            "auto" => McpPermissionMode::Auto,
+            other => {
+                log::warn!(
+                    "未知的 MCP 权限模式 {:?}（可能来自更高版本），按最严的 Agent 处理",
+                    other
+                );
+                McpPermissionMode::Agent
+            }
+        }
+    }
+}
+
+impl Default for McpPermissionMode {
+    fn default() -> Self {
+        Self::Agent
+    }
+}
+
+impl<'de> Deserialize<'de> for McpPermissionMode {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        // 反序列化成 Value 再取字符串：字段缺失不会走到这里（serde default 兜底），
+        // 类型不对（数字/对象/数组）也退回最严取值，而不是让整个配置文件解析失败。
+        let value = serde_json::Value::deserialize(deserializer)?;
+        Ok(match value.as_str() {
+            Some(s) => Self::from_wire(s),
+            None => {
+                log::warn!(
+                    "MCP 权限模式字段类型异常（{:?}），按最严的 Agent 处理",
+                    value
+                );
+                McpPermissionMode::Agent
+            }
+        })
+    }
+}
+
 /// Settings for the AGENT mode's command-execution policy.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[serde(rename_all = "camelCase", default)]
@@ -822,6 +894,10 @@ pub struct AppSettings {
     pub llm_registry: LlmRegistry,
     #[serde(default)]
     pub agent_mode_settings: AgentModeSettings,
+    /// MCP server 对外部 agent 命令采用的权限模式（复用「安全与审批」的 Agent / Plan / Auto 判定）。
+    /// 默认 `agent`（最严）：危险命令一律拒绝，需要审批的命令在无头 MCP 下被拦截。
+    #[serde(default)]
+    pub mcp_permission_mode: McpPermissionMode,
     #[serde(default)]
     pub experimental_settings: ExperimentalSettings,
     /// 长期记忆（总开关 + 后台复盘开关）。
@@ -994,6 +1070,7 @@ impl Default for AppSettings {
             llm_config: default_llm_config(),
             llm_registry: LlmRegistry::default(),
             agent_mode_settings: AgentModeSettings::default(),
+            mcp_permission_mode: McpPermissionMode::default(),
             experimental_settings: ExperimentalSettings::default(),
             memory_settings: MemorySettings::default(),
             file_manager_path: default_file_manager_path(),
@@ -1348,6 +1425,65 @@ mod tests {
             serde_json::from_str::<CommandApprovalEngine>("\"jev\"").unwrap(),
             CommandApprovalEngine::Jev
         );
+    }
+
+    /// MCP 权限模式的线上取值必须稳定——前端 TS 联合类型与它逐字对齐。
+    #[test]
+    fn mcp_permission_mode_wire_values_are_stable() {
+        assert_eq!(
+            serde_json::to_string(&McpPermissionMode::Agent).unwrap(),
+            "\"agent\""
+        );
+        assert_eq!(
+            serde_json::to_string(&McpPermissionMode::Plan).unwrap(),
+            "\"plan\""
+        );
+        assert_eq!(
+            serde_json::to_string(&McpPermissionMode::Auto).unwrap(),
+            "\"auto\""
+        );
+    }
+
+    /// 默认是最严的 Agent：危险命令一律拒绝、需要审批的命令在无头 MCP 下被拦截。
+    #[test]
+    fn mcp_permission_mode_defaults_to_agent() {
+        assert_eq!(McpPermissionMode::default(), McpPermissionMode::Agent);
+        assert_eq!(
+            AppSettings::default().mcp_permission_mode,
+            McpPermissionMode::Agent
+        );
+    }
+
+    /// 未知取值（更高版本写入的第四种模式）不能让整个 settings.json 解析失败，
+    /// 按最严的 Agent 处理（同 `unknown_update_mode_degrades_to_notify_without_failing`）。
+    #[test]
+    fn unknown_mcp_permission_mode_degrades_to_agent_without_failing() {
+        let parsed: AppSettings = serde_json::from_str(
+            r#"{"fontSize":15,"mcpPermissionMode":"superauto"}"#,
+        )
+        .expect("unknown mode should load");
+        assert_eq!(parsed.mcp_permission_mode, McpPermissionMode::Agent);
+        assert_eq!(parsed.font_size, 15, "同文件其他字段照常生效");
+    }
+
+    /// 类型异常（数字）同样退化为 Agent，不炸整个配置。
+    #[test]
+    fn malformed_mcp_permission_mode_type_degrades_to_agent() {
+        let parsed: AppSettings =
+            serde_json::from_str(r#"{"mcpPermissionMode":3}"#).expect("malformed mode should load");
+        assert_eq!(parsed.mcp_permission_mode, McpPermissionMode::Agent);
+    }
+
+    /// 三个取值到 `AgentMode` 的一对一映射（Plan 的进一步折算由 tool_dispatcher 负责）。
+    #[test]
+    fn mcp_permission_mode_maps_to_agent_mode() {
+        use crate::agent::task::AgentMode;
+        assert_eq!(
+            McpPermissionMode::Agent.to_agent_mode(),
+            AgentMode::Agent
+        );
+        assert_eq!(McpPermissionMode::Plan.to_agent_mode(), AgentMode::Plan);
+        assert_eq!(McpPermissionMode::Auto.to_agent_mode(), AgentMode::Auto);
     }
 
     /// 未知取值（更高版本写入的第三种引擎）不能让整个 settings.json 解析失败，

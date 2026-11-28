@@ -442,6 +442,9 @@ export interface McpServerListResponse {
 
 export type AgentMode = 'plan' | 'agent' | 'auto';
 
+/** MCP server 对外部 agent 命令采用的权限模式（复用「安全与审批」的 Agent / Plan / Auto 判定）。 */
+export type McpPermissionMode = 'agent' | 'plan' | 'auto';
+
 /** 后端 `agent/task.rs` 的 `AgentStatus` 镜像：**变体名一一对应**。
  *
  *  但别误以为有强制约束 —— `AgentStatus` 没有 `#[serde(rename_all)]`（Rust 侧
@@ -1071,6 +1074,8 @@ export interface AppSettings {
   /** 多渠道多模型注册表（渠道 / 模型 / 场景槽位）。取代旧 llmConfig。 */
   llmRegistry: LlmRegistry;
   agentModeSettings: AgentModeSettings;
+  /** MCP server 对外部 agent 命令采用的权限模式。默认 `agent`（最严）。 */
+  mcpPermissionMode: McpPermissionMode;
   experimentalSettings?: ExperimentalSettings;
   /** 长期记忆：总开关 + 后台复盘开关（记忆模型在 `llmRegistry.slots.memoryModelId`）。 */
   memorySettings: MemorySettings;

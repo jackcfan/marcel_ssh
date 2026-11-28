@@ -5,9 +5,9 @@
 // 架构边界：
 // - 直接使用 `SshManager` 的无头连接（`connect_headless`）+ `command_exec`
 // - 不经过 agent 工具层（那是给内置 agent 用的）
-// - **不经过命令风险评估**：外部 agent 被视为可信（用户显式把它接进来的），
-//   命令安全由调用方自负其责。这一条是产品决策，不是遗漏——见
-//   `CommandSource::ExternalMcp` 与 `docs/mcp-server.md` 的安全说明。
+// - **命令与受保护路径经过风险评估**：由注入的 `approval_gate` 在提交执行前按
+//   「安全与审批」的规则判定（危险命令拒绝、需审批的拦截），见
+//   `approval_gate` 与 `docs/mcp-server.md` 的安全说明。`None`（测试/无设置）时不评估。
 
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -21,6 +21,7 @@ use crate::command_exec::{CommandExecutionManager, CommandSource, CommandTicket,
 use crate::config::connections::{ConnectionStore, SavedConnection};
 use crate::data::JsonStore;
 use crate::error::AppError;
+use crate::mcp_server::approval_gate::McpApprovalGate;
 use crate::mcp_server::sftp_ops::{FileInfo, SftpExecutor, TransferResult};
 use crate::ssh::auth::AuthMethod;
 use crate::ssh::connection::ConnectionConfig;
@@ -71,6 +72,9 @@ pub struct ExternalExecutor {
     /// 刻意不写系统密钥链：临时连接的语义就是「随进程生灭」，
     /// 落盘反而制造出没人清理的凭据残留。
     temp_auth: RwLock<HashMap<String, AuthMethod>>,
+    /// 命令/文件权限闸门。`None` = 不评估（测试与无设置场景）；生产路径经
+    /// [`Self::with_approval_gate`] 注入。
+    approval_gate: Option<Arc<McpApprovalGate>>,
 }
 
 /// 连接信息（不含敏感数据）
@@ -116,7 +120,14 @@ impl ExternalExecutor {
             sftp_executor,
             sessions: TokioMutex::new(HashMap::new()),
             temp_auth: RwLock::new(HashMap::new()),
+            approval_gate: None,
         }
+    }
+
+    /// 注入命令/文件权限闸门（生产路径用）。`new` 建的不带闸门，测试与无设置场景不评估。
+    pub fn with_approval_gate(mut self, gate: Arc<McpApprovalGate>) -> Self {
+        self.approval_gate = Some(gate);
+        self
     }
 
     /// 列出所有连接（不含敏感信息）
@@ -228,7 +239,19 @@ impl ExternalExecutor {
         })
     }
 
-    /// 执行 SSH 命令（不经过风险评估）
+    /// 命令执行前的权限闸门检查（`ssh_execute` 工具与 `agent_task` 内部命令共用）。
+    ///
+    /// 刻意放在工具层而不是 `execute_command` 内部：`execute_command` 还被
+    /// `get_working_directory`（`pwd`）与 `test_connection`（`echo OK` / `uname -sr`）
+    /// 这类只读诊断当内部探针用，那些不该被命令审批拦住。
+    pub async fn check_command(&self, command: &str) -> Result<(), AppError> {
+        if let Some(gate) = &self.approval_gate {
+            gate.check_command(command).await?;
+        }
+        Ok(())
+    }
+
+    /// 执行 SSH 命令（裸执行；权限闸门由 `check_command` 在工具层先过）
     pub async fn execute_command(
         &self,
         connection_id: &str,
@@ -481,6 +504,9 @@ impl ExternalExecutor {
         local_path: &str,
         remote_path: &str,
     ) -> Result<TransferResult, AppError> {
+        if let Some(gate) = &self.approval_gate {
+            gate.check_remote_path(remote_path).await?;
+        }
         let session_id = self.ensure_session(connection_id).await?;
         self.sftp_executor
             .upload(&session_id, local_path, remote_path)
@@ -493,6 +519,9 @@ impl ExternalExecutor {
         remote_path: &str,
         local_path: &str,
     ) -> Result<TransferResult, AppError> {
+        if let Some(gate) = &self.approval_gate {
+            gate.check_remote_path(remote_path).await?;
+        }
         let session_id = self.ensure_session(connection_id).await?;
         self.sftp_executor
             .download(&session_id, remote_path, local_path)
@@ -514,6 +543,9 @@ impl ExternalExecutor {
         remote_path: &str,
         recursive: bool,
     ) -> Result<(), AppError> {
+        if let Some(gate) = &self.approval_gate {
+            gate.check_remote_path(remote_path).await?;
+        }
         let session_id = self.ensure_session(connection_id).await?;
         self.sftp_executor
             .delete(&session_id, remote_path, recursive)

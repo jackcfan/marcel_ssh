@@ -46,7 +46,7 @@ function holdText(info: McpHttpRuntimeInfo): { title: string; body: string } {
  * 属于「纯功能」：只是已有命令的一层界面，不协调别的功能；保活登记在 mobileBridge。
  */
 export function MobileMcpServerSection() {
-  const { settings } = useSettingsActions();
+  const { settings, update } = useSettingsActions();
   const keepAliveEnabled = settings.mobileBackgroundSettings.keepAliveEnabled;
 
   const [status, setStatus] = useState<McpHttpRuntimeInfo | null>(null);
@@ -269,12 +269,39 @@ export function MobileMcpServerSection() {
         </MobileSettingRow>
       )}
 
+      <MobileSettingRow
+        label="命令权限沿用"
+        description="外部 Agent 的命令与文件操作，按这里选的模式走「安全与审批」的规则。MCP 无人值守：危险命令一律拒绝，需要审批的操作会被直接拦截、不弹窗。"
+      >
+        <div className="mt-3 grid grid-cols-3 gap-1 rounded-xl bg-surface-sunken p-1">
+          {([
+            ['agent', 'Agent'],
+            ['plan', 'Plan'],
+            ['auto', 'Auto'],
+          ] as const).map(([value, label]) => (
+            <button
+              key={value}
+              type="button"
+              onClick={() => update({ mcpPermissionMode: value })}
+              aria-pressed={settings.mcpPermissionMode === value}
+              className={`min-h-[44px] rounded-lg px-2 text-body font-medium transition-colors duration-100 ${
+                settings.mcpPermissionMode === value
+                  ? 'bg-zinc-700 text-fg'
+                  : 'text-fg-tertiary active:bg-state-soft'
+              }`}
+            >
+              {label}
+            </button>
+          ))}
+        </div>
+      </MobileSettingRow>
+
       <div className="mt-2 flex items-start gap-2 rounded-xl border border-amber-500/20 bg-amber-500/5 p-3">
         <ShieldAlert className="mt-0.5 h-4 w-4 flex-shrink-0 text-amber-400" />
         <p className="text-meta leading-5 text-amber-200/90">
-          外部 Agent 可以在你的服务器上执行命令、收发文件，这些命令
-          <span className="font-medium">不经过风险评估，也不会弹审批</span>
-          。只接你信任的 Agent。
+          需要你审批的操作在 MCP 下没有弹窗，会被
+          <span className="font-medium">直接拦截</span>
+          ，灾难性命令一律拒绝。只接你信任的 Agent。
         </p>
       </div>
 

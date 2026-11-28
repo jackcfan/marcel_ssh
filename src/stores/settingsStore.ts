@@ -121,6 +121,7 @@ const DEFAULT_SETTINGS: AppSettings = {
   defaultAgentMode: 'agent',
   llmRegistry: DEFAULT_LLM_REGISTRY,
   agentModeSettings: DEFAULT_AGENT_MODE_SETTINGS,
+  mcpPermissionMode: 'agent',
   experimentalSettings: DEFAULT_EXPERIMENTAL_SETTINGS,
   memorySettings: DEFAULT_MEMORY_SETTINGS,
   conversationImagesMode: 'onDemand',

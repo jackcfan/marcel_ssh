@@ -52,7 +52,7 @@ pub enum CommandSource {
     Agent,
     /// 插件系统后端路由的命令执行。
     Plugin,
-    /// 外部 MCP client 调用（绕过风险评估，外部 agent 自负其责）。
+    /// 外部 MCP client 调用（风险评估已在 MCP 闸门完成，见 `mcp_server::approval_gate`）。
     ExternalMcp,
 }
 

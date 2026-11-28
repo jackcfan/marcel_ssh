@@ -161,7 +161,7 @@ impl ToolRegistry {
     fn ssh_execute_schema() -> serde_json::Value {
         json!({
             "name": "ssh_execute",
-            "description": "在远程服务器上执行 SSH 命令。返回标准输出、标准错误和退出码。sudo 可自动使用已保存的 sudo 密码或当前连接的 SSH 登录密码，但不会弹密码框；没有可用凭据时会报错。注意：此工具绕过 Marcel SSH 的命令风险评估，调用方需自行确保命令安全。",
+            "description": "在远程服务器上执行 SSH 命令。返回标准输出、标准错误和退出码。sudo 可自动使用已保存的 sudo 密码或当前连接的 SSH 登录密码，但不会弹密码框；没有可用凭据时会报错。命令会按设置里选定的权限模式（agent / plan / auto）做风险评估：危险命令一律拒绝，需要审批的命令在 MCP 下会被拦截（MCP 无审批弹窗）。",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -384,7 +384,7 @@ impl ToolRegistry {
         注意：任务执行期间无法向用户提问，所以任务描述要把目标和约束说清楚。\
         sudo 同样不会弹密码框：只能用已保存的 sudo 密码或当前连接的 SSH 登录密码，\
         没有可用凭据或被拒时会失败，不要指望在任务里临时问密码。\
-        安全提示：此工具执行的命令不经过 Marcel SSH 的风险评估，也不会弹审批。",
+        安全提示：任务里的命令会按设置里选定的权限模式做风险评估；危险命令一律拒绝，需要审批的命令会被拦截（MCP 无审批弹窗）。",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -449,6 +449,14 @@ impl ToolRegistry {
             .ok_or_else(|| McpError::invalid_params("Missing 'command'"))?;
 
         let timeout_ms = arguments.get("timeout_ms").and_then(|v| v.as_u64());
+
+        // 命令执行前过权限闸门：危险命令拒绝、需要审批的命令在无头 MCP 下拦截。
+        // 放在工具层而非 `execute_command` 内部，是为了不拦 `get_working_directory` /
+        // `test_connection` 内部的只读探针（`pwd` / `echo OK` / `uname -sr`）。
+        self.executor
+            .check_command(command)
+            .await
+            .map_err(map_app_error)?;
 
         let output = self
             .executor

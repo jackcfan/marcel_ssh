@@ -2,6 +2,7 @@ import { useCallback, useEffect, useState } from 'react';
 import { RefreshCw, ShieldAlert, Terminal, Globe } from 'lucide-react';
 
 import Button from '@/components/ui/Button';
+import Select from '@/components/ui/Select';
 import Toggle from '@/components/ui/Toggle';
 import { getErrorMessage } from '@/lib/errors';
 import {
@@ -12,10 +13,11 @@ import {
   mcpServerStatus,
   mcpServerStopHttp,
 } from '@/lib/tauri';
-import type { McpClientConfig, McpHttpRuntimeInfo } from '@/lib/types';
+import type { McpClientConfig, McpHttpRuntimeInfo, McpPermissionMode } from '@/lib/types';
 import { isExposedBind, isValidPort, sanitizePortInput } from '@/lib/mcpServerUi';
 import { Card, SettingItem } from './helpers';
 import { CodeBlock, CopyButton, StatusPill } from './mcpServerParts';
+import { useSettingsActions } from './SettingsActionsContext';
 
 export function McpServerSection() {
   const [status, setStatus] = useState<McpHttpRuntimeInfo | null>(null);
@@ -26,6 +28,8 @@ export function McpServerSection() {
   const [pendingToken, setPendingToken] = useState('');
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
+
+  const { settings, update } = useSettingsActions();
 
   const running = status !== null;
 
@@ -128,19 +132,36 @@ export function McpServerSection() {
         </SettingItem>
 
         <SettingItem fullWidth
-          id="mcp-external-agent-trust"
-          label="它能做什么"
-          description="外部 Agent 可以执行命令、收发文件，命令不经过 Marcel SSH 的风险评估，也不会弹审批。"
+          id="mcp-external-agent-permission"
+          label="命令权限沿用"
+          description="外部 Agent 的命令与文件操作，按这里选的模式走「安全与审批」的规则。MCP 无人值守：危险命令一律拒绝，需要审批的操作会被直接拦截、不弹窗。"
           sectionId="settings-mcp-server"
-          keywords={['安全', '权限', '审批', '风险', 'trust', 'security']}
+          keywords={[
+            '安全', '权限', '审批', '风险', 'trust', 'security',
+            'agent', 'plan', 'auto', 'mcpPermissionMode',
+          ]}
         >
-          <div className="flex items-start gap-2 rounded-lg border border-amber-500/20 bg-amber-500/5 p-3">
-            <ShieldAlert className="w-4 h-4 text-amber-400 flex-shrink-0 mt-1" />
-            <p className="text-meta leading-5 text-amber-200/90">
-              这是刻意的设计——「是你把这个 Agent 接进来的」。所以
-              <span className="font-medium">只接你信任的 Agent</span>
-              ，并且不要把它暴露给不可信的人。
-            </p>
+          <div className="space-y-3">
+            <Select
+              value={settings.mcpPermissionMode}
+              onChange={(v) => update({ mcpPermissionMode: v as McpPermissionMode })}
+              options={[
+                { value: 'agent', label: 'Agent（最严）' },
+                { value: 'plan', label: 'Plan' },
+                { value: 'auto', label: 'Auto（最宽松）' },
+              ]}
+              ariaLabel="MCP 命令权限沿用"
+              className="w-full max-w-sm"
+            />
+            <div className="flex items-start gap-2 rounded-lg border border-amber-500/20 bg-amber-500/5 p-3">
+              <ShieldAlert className="w-4 h-4 text-amber-400 flex-shrink-0 mt-1" />
+              <p className="text-meta leading-5 text-amber-200/90">
+                需要你审批的操作在 MCP 下没有弹窗，会被<span className="font-medium">直接拦截</span>
+                ，灾难性命令一律拒绝。所以
+                <span className="font-medium">只接你信任的 Agent</span>
+                ，并且不要把它暴露给不可信的人。
+              </p>
+            </div>
           </div>
         </SettingItem>
       </Card>
