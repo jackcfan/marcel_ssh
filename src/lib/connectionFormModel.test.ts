@@ -28,6 +28,12 @@ const validValues = {
   jumpKeyPath: '',
   jumpPassword: '',
   hasJumpPassword: false,
+  connectionType: '',
+  bastionHost: '',
+  bastionUsername: '',
+  bastionPort: 22,
+  targetAddress: '',
+  targetAccount: '',
 };
 
 describe('validateConnectionForm', () => {
@@ -123,6 +129,37 @@ describe('validateConnectionForm', () => {
     });
     expect(errors.jumpHost).toBeUndefined();
     expect(errors.jumpPort).toBeUndefined();
+  });
+
+  it('堡垒机类型：堡垒机主机/用户名必填、端口范围、目标地址账号成对', () => {
+    const errors = validateConnectionForm({
+      ...validValues,
+      connectionType: 'bastion',
+      bastionHost: '',
+      bastionUsername: '',
+      bastionPort: 0,
+      targetAddress: '10.11.6.27',
+      targetAccount: '',
+    });
+    expect(errors.bastionHost).toBe('堡垒机主机为必填项');
+    expect(errors.bastionUsername).toBe('堡垒机用户名为必填项');
+    expect(errors.bastionPort).toBe('端口必须在 1-65535 之间');
+    expect(errors.targetAddress).toBe('目标地址与账号需同时填写');
+    // 堡垒机不校验普通 host/username
+    expect(errors.host).toBeUndefined();
+    expect(errors.username).toBeUndefined();
+  });
+
+  it('堡垒机类型合法时返回空错误表', () => {
+    expect(
+      validateConnectionForm({
+        ...validValues,
+        connectionType: 'bastion',
+        bastionHost: '10.11.0.3',
+        bastionUsername: 'gang.wu',
+        bastionPort: 7850,
+      }),
+    ).toEqual({});
   });
 });
 
@@ -266,6 +303,37 @@ describe('buildSavedConnection', () => {
     });
     expect(withPath.jumpKeyId).toBeUndefined();
     expect(withPath.jumpKeyPath).toBe('/home/me/key');
+  });
+
+  it('堡垒机：落盘堡垒机字段与 target，host 显示目标或堡垒机', () => {
+    const saved = buildSavedConnection({
+      ...validValues,
+      connectionType: 'bastion',
+      bastionHost: ' 10.11.0.3 ',
+      bastionPort: 7850,
+      bastionUsername: ' gang.wu ',
+      targetAddress: '10.11.6.27',
+      targetAccount: 'gitlab-runner',
+    });
+    expect(saved.connectionType).toBe('bastion');
+    expect(saved.bastionHost).toBe('10.11.0.3');
+    expect(saved.bastionPort).toBe(7850);
+    expect(saved.bastionUsername).toBe('gang.wu');
+    expect(saved.targetAddress).toBe('10.11.6.27');
+    expect(saved.targetAccount).toBe('gitlab-runner');
+    expect(saved.host).toBe('10.11.6.27');
+    expect(saved.username).toBe('gitlab-runner');
+    expect(saved.authMethod).toBe('Password');
+  });
+
+  it('普通连接不写任何堡垒机字段', () => {
+    const saved = buildSavedConnection({ ...validValues });
+    expect(saved.connectionType).toBeUndefined();
+    expect(saved.bastionHost).toBeUndefined();
+    expect(saved.bastionPort).toBeUndefined();
+    expect(saved.bastionUsername).toBeUndefined();
+    expect(saved.targetAddress).toBeUndefined();
+    expect(saved.targetAccount).toBeUndefined();
   });
 });
 

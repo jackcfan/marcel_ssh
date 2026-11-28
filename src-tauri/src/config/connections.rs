@@ -50,6 +50,24 @@ pub struct SavedConnection {
     /// 首次成功连接后自动探测到的远端平台；旧数据没有这个字段。
     #[serde(default)]
     pub remote_platform: Option<RemotePlatform>,
+    /// 连接类型：`None` = 普通 SSH，`Some("bastion")` = 堡垒机。旧数据没有。
+    #[serde(default)]
+    pub connection_type: Option<String>,
+    /// 堡垒机主机地址（`connection_type == "bastion"` 时使用）。
+    #[serde(default)]
+    pub bastion_host: Option<String>,
+    /// 堡垒机 SSH 端口。
+    #[serde(default)]
+    pub bastion_port: Option<u16>,
+    /// 堡垒机登录用户名。
+    #[serde(default)]
+    pub bastion_username: Option<String>,
+    /// 目标机地址（可选；填了则直达目标机，否则落到堡垒机菜单）。
+    #[serde(default)]
+    pub target_address: Option<String>,
+    /// 目标机账号（可选；与 `target_address` 成对）。
+    #[serde(default)]
+    pub target_account: Option<String>,
 }
 
 /// Store for managing saved SSH connections.
@@ -182,6 +200,12 @@ mod tests {
             jump_key_path: None,
             jump_key_id: None,
             remote_platform: None,
+            connection_type: None,
+            bastion_host: None,
+            bastion_port: None,
+            bastion_username: None,
+            target_address: None,
+            target_account: None,
         }
     }
 
@@ -304,5 +328,29 @@ mod tests {
         let mut store = store_of(vec![conn("a", None)]);
         store.replace_keeping_order(conn("new", None));
         assert_eq!(ids(&store), vec!["a", "new"]);
+    }
+
+    /// 堡垒机字段全部 `#[serde(default)]`：老数据没有这些键也能反序列化，值全 None。
+    #[test]
+    fn bastion_fields_deserialize_with_defaults() {
+        let c: SavedConnection = serde_json::from_str(
+            r#"{"id":"b1","name":"堡垒","host":"","port":22,"username":"","authMethod":"Password","connectionType":"bastion","bastionHost":"10.11.0.3","bastionPort":7850,"bastionUsername":"gang.wu","targetAddress":"10.11.6.27","targetAccount":"gitlab-runner"}"#,
+        )
+        .unwrap();
+        assert_eq!(c.connection_type.as_deref(), Some("bastion"));
+        assert_eq!(c.bastion_host.as_deref(), Some("10.11.0.3"));
+        assert_eq!(c.bastion_port, Some(7850));
+        assert_eq!(c.bastion_username.as_deref(), Some("gang.wu"));
+        assert_eq!(c.target_address.as_deref(), Some("10.11.6.27"));
+        assert_eq!(c.target_account.as_deref(), Some("gitlab-runner"));
+
+        // 老数据：没有这些字段时全为 None
+        let old: SavedConnection = serde_json::from_str(
+            r#"{"id":"x","name":"旧","host":"1.2.3.4","port":22,"username":"root","authMethod":"Password"}"#,
+        )
+        .unwrap();
+        assert_eq!(old.connection_type, None);
+        assert_eq!(old.bastion_host, None);
+        assert_eq!(old.target_address, None);
     }
 }

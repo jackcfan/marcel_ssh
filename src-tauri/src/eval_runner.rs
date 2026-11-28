@@ -673,6 +673,12 @@ fn run_job() {
                     jump_key_path: None,
                     jump_key_id: None,
                     remote_platform: None,
+                    connection_type: None,
+                    bastion_host: None,
+                    bastion_port: None,
+                    bastion_username: None,
+                    target_address: None,
+                    target_account: None,
                 });
                 Ok(())
             })
@@ -696,6 +702,7 @@ fn run_job() {
                     connection_id: Some(EVAL_CONNECTION_ID.into()),
                     trust_new_host_key: false,
                     jump: None,
+                    bastion_target: None,
                 },
                 app.handle().clone(),
             )

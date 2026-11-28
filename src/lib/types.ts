@@ -256,6 +256,18 @@ export interface SavedConnection {
   jumpKeyId?: string;
   /** 首次成功连接后自动探测到的远端平台；旧数据没有这个字段。 */
   remotePlatform?: RemotePlatform;
+  /** 连接类型：缺省 = 普通 SSH，`'bastion'` = 堡垒机（JumpServer）。 */
+  connectionType?: string;
+  /** 堡垒机主机地址（connectionType === 'bastion' 时使用）。 */
+  bastionHost?: string;
+  /** 堡垒机 SSH 端口。 */
+  bastionPort?: number;
+  /** 堡垒机登录用户名。 */
+  bastionUsername?: string;
+  /** 目标机地址（可选；填了则直达目标机，否则落到堡垒机菜单）。 */
+  targetAddress?: string;
+  /** 目标机账号（可选；与 targetAddress 成对）。 */
+  targetAccount?: string;
 }
 
 /**

@@ -168,6 +168,10 @@ pub enum SecretSlot {
     /// 只有「sudo 真的要密码 + 用户亲手输入」才写；从登录密码借来的那份不复制进来
     /// （登录密码自己就在 `SshPassword` 槽位里，复制只会多一份要维护的秘密）。
     SudoPassword(String),
+    /// 某个堡垒机连接的登录密码（账号 `bastion:{连接 id}`）。
+    BastionPassword(String),
+    /// 某个堡垒机连接的 TOTP 种子（账号 `bastion:otp:{连接 id}`）。有它则连接时自动算 OTP。
+    BastionOtpSeed(String),
     /// 私钥库的主密钥（账号 `keys:master`）：32 字节 AES 密钥的 base64，用来加解密
     /// `keys/` 目录里的私钥密文（见 `ssh::key_store`）。
     ///
@@ -215,6 +219,8 @@ impl SecretSlot {
             SecretSlot::JumpPassword(id) => Cow::Owned(format!("jump:{}", id)),
             SecretSlot::JumpKeyPassphrase(id) => Cow::Owned(format!("jump:pk:{}", id)),
             SecretSlot::SudoPassword(id) => Cow::Owned(format!("sudo:{}", id)),
+            SecretSlot::BastionPassword(id) => Cow::Owned(format!("bastion:{}", id)),
+            SecretSlot::BastionOtpSeed(id) => Cow::Owned(format!("bastion:otp:{}", id)),
             SecretSlot::KeyStoreMaster => Cow::Borrowed("keys:master"),
             SecretSlot::SyncDataKey => Cow::Borrowed("sync2_data_key"),
             SecretSlot::SyncRecoveryKey => Cow::Borrowed("sync2_recovery_key"),
@@ -244,7 +250,9 @@ impl SecretSlot {
             | SecretSlot::SshKeyPassphrase(_)
             | SecretSlot::JumpPassword(_)
             | SecretSlot::JumpKeyPassphrase(_)
-            | SecretSlot::SudoPassword(_) => SyncTier::Secret,
+            | SecretSlot::SudoPassword(_)
+            | SecretSlot::BastionPassword(_)
+            | SecretSlot::BastionOtpSeed(_) => SyncTier::Secret,
             // 同步自己的密钥与旧版遗留：都只对这台设备有意义，绝不进机密同步。
             SecretSlot::KeyStoreMaster
             | SecretSlot::SyncDataKey
@@ -276,6 +284,8 @@ impl SecretSlot {
             SecretSlot::JumpPassword(_) => "跳板机密码",
             SecretSlot::JumpKeyPassphrase(_) => "跳板机私钥口令",
             SecretSlot::SudoPassword(_) => "sudo 密码",
+            SecretSlot::BastionPassword(_) => "堡垒机密码",
+            SecretSlot::BastionOtpSeed(_) => "堡垒机 OTP 种子",
             SecretSlot::KeyStoreMaster => "私钥库主密钥",
             SecretSlot::SyncDataKey => "同步数据密钥",
             SecretSlot::SyncRecoveryKey => "同步恢复密钥",
@@ -288,17 +298,19 @@ impl SecretSlot {
     }
 
     /// 一个已保存连接名下的全部槽位（登录密码 / 私钥口令 / 跳板机密码 /
-    /// 跳板机私钥口令 / sudo 密码）。
+    /// 跳板机私钥口令 / sudo 密码 / 堡垒机密码 / 堡垒机 OTP 种子）。
     ///
     /// 删连接要把它们一并清掉，以后同步按连接导出凭据也走这里——**新增「跟着连接走」的
     /// 变体必须加进来**，否则删连接会在密钥链里留下孤儿条目。
-    pub fn for_connection(connection_id: &str) -> [SecretSlot; 5] {
+    pub fn for_connection(connection_id: &str) -> [SecretSlot; 7] {
         [
             SecretSlot::SshPassword(connection_id.to_string()),
             SecretSlot::SshKeyPassphrase(connection_id.to_string()),
             SecretSlot::JumpPassword(connection_id.to_string()),
             SecretSlot::JumpKeyPassphrase(connection_id.to_string()),
             SecretSlot::SudoPassword(connection_id.to_string()),
+            SecretSlot::BastionPassword(connection_id.to_string()),
+            SecretSlot::BastionOtpSeed(connection_id.to_string()),
         ]
     }
 
@@ -416,6 +428,20 @@ impl SecretSlot {
                 .iter()
                 .any(|c| c == id)
                 .then(|| SecretSlot::LlmChannel(id.to_string()));
+        }
+        if let Some(id) = account.strip_prefix("bastion:otp:") {
+            return catalog
+                .connection_ids
+                .iter()
+                .any(|c| c == id)
+                .then(|| SecretSlot::BastionOtpSeed(id.to_string()));
+        }
+        if let Some(id) = account.strip_prefix("bastion:") {
+            return catalog
+                .connection_ids
+                .iter()
+                .any(|c| c == id)
+                .then(|| SecretSlot::BastionPassword(id.to_string()));
         }
         // 连接密码的账号名就是连接 id 本身（没有前缀），只能靠「本机确实有这条连接」认
         if catalog.connection_ids.iter().any(|c| c == account) {
@@ -751,6 +777,8 @@ mod tests {
         v.push(SecretSlot::JumpPassword("c1".into()));
         v.push(SecretSlot::JumpKeyPassphrase("c1".into()));
         v.push(SecretSlot::SudoPassword("c1".into()));
+        v.push(SecretSlot::BastionPassword("c1".into()));
+        v.push(SecretSlot::BastionOtpSeed("c1".into()));
         v.push(SecretSlot::McpHeaders("s1".into()));
         v
     }
@@ -780,6 +808,8 @@ mod tests {
             (SecretSlot::JumpPassword("c1".into()), "jump:c1"),
             (SecretSlot::JumpKeyPassphrase("c1".into()), "jump:pk:c1"),
             (SecretSlot::SudoPassword("c1".into()), "sudo:c1"),
+            (SecretSlot::BastionPassword("c1".into()), "bastion:c1"),
+            (SecretSlot::BastionOtpSeed("c1".into()), "bastion:otp:c1"),
             (SecretSlot::KeyStoreMaster, "keys:master"),
             (SecretSlot::SyncDataKey, "sync2_data_key"),
             (SecretSlot::SyncRecoveryKey, "sync2_recovery_key"),
@@ -905,6 +935,8 @@ mod tests {
                         | SecretSlot::JumpPassword(_)
                         | SecretSlot::JumpKeyPassphrase(_)
                         | SecretSlot::SudoPassword(_)
+                        | SecretSlot::BastionPassword(_)
+                        | SecretSlot::BastionOtpSeed(_)
                 )
             })
             .count();
@@ -1003,7 +1035,9 @@ mod tests {
                 | SecretSlot::SshKeyPassphrase(_)
                 | SecretSlot::JumpPassword(_)
                 | SecretSlot::JumpKeyPassphrase(_)
-                | SecretSlot::SudoPassword(_) => false,
+                | SecretSlot::SudoPassword(_)
+                | SecretSlot::BastionPassword(_)
+                | SecretSlot::BastionOtpSeed(_) => false,
             };
             assert_eq!(
                 fixed.contains(&slot),
@@ -1049,6 +1083,8 @@ mod tests {
             "llm_channel_does-not-exist",
             "llm_channel_",   // 空 id
             "mcp_headers_s1", // T8 才认识
+            "bastion:does-not-exist",
+            "bastion:otp:does-not-exist",
         ] {
             assert_eq!(
                 SecretSlot::from_account(account, &catalog),
@@ -1073,6 +1109,14 @@ mod tests {
             SecretSlot::from_account("sudo:c1", &catalog),
             Some(SecretSlot::SudoPassword("c1".into()))
         );
+        assert_eq!(
+            SecretSlot::from_account("bastion:c1", &catalog),
+            Some(SecretSlot::BastionPassword("c1".into()))
+        );
+        assert_eq!(
+            SecretSlot::from_account("bastion:otp:c1", &catalog),
+            Some(SecretSlot::BastionOtpSeed("c1".into()))
+        );
         // 连接密码：账号名就是连接 id，必须本机确实有这条连接才认
         assert_eq!(
             SecretSlot::from_account("c1", &catalog),
@@ -1094,8 +1138,8 @@ mod tests {
             mcp_ids: vec![],
         };
         let slots = SecretSlot::enumerable_slots(&catalog);
-        // 每条连接 5 个槽位；每个渠道 2 个（API Key + 自定义请求头）
-        assert_eq!(slots.len(), SecretSlot::fixed_slots().len() + 2 * 5 + 2);
+        // 每条连接 7 个槽位；每个渠道 2 个（API Key + 自定义请求头）
+        assert_eq!(slots.len(), SecretSlot::fixed_slots().len() + 2 * 7 + 2);
         let accounts: std::collections::HashSet<String> =
             slots.iter().map(|s| s.account().into_owned()).collect();
         assert_eq!(accounts.len(), slots.len(), "枚举里有重复槽位");

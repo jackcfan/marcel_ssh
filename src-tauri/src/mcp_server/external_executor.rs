@@ -224,6 +224,7 @@ impl ExternalExecutor {
             trust_new_host_key: false,
             // 临时连接不支持跳板机（外部调用没有配置跳板机的入口）
             jump: None,
+            bastion_target: None,
         })
     }
 
@@ -384,6 +385,12 @@ impl ExternalExecutor {
                     jump_key_path: None,
                     jump_key_id: None,
                     remote_platform: None,
+                    connection_type: None,
+                    bastion_host: None,
+                    bastion_port: None,
+                    bastion_username: None,
+                    target_address: None,
+                    target_account: None,
                 });
             })
             .await;

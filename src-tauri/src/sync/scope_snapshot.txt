@@ -6,6 +6,10 @@
 # 更新之后看一眼 diff：那是新增 / 改动的字段清单，逐条确认作用域是不是想要的。
 connections	connections / (顺序)	shared
 connections	connections / * / authMethod	shared
+connections	connections / * / bastionHost	shared
+connections	connections / * / bastionPort	shared
+connections	connections / * / bastionUsername	shared
+connections	connections / * / connectionType	shared
 connections	connections / * / group	shared
 connections	connections / * / host	shared
 connections	connections / * / id	shared
@@ -21,6 +25,8 @@ connections	connections / * / lastConnected	local
 connections	connections / * / name	shared
 connections	connections / * / port	shared
 connections	connections / * / remotePlatform	shared
+connections	connections / * / targetAccount	shared
+connections	connections / * / targetAddress	shared
 connections	connections / * / useJump	shared
 connections	connections / * / username	shared
 knownHosts	entries / * / algorithm	shared

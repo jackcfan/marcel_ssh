@@ -61,6 +61,8 @@ tauri-plugin-opener = "^2"
 # APK「后台下载 + 一键拉起系统安装器」，两端都要 sha256 校验安装包完整性与
 # 磁盘剩余空间预检（minisign 验签仅 Windows 需要，见下方 target 段）。
 sha2 = "0.10"
+# 堡垒机 OTP 的 TOTP（HMAC-SHA1）：与 sha2/hmac 同代 RustCrypto，纯 Rust，双端可编译。
+sha1 = "0.10"
 # MCP Server 的 HTTP transport（mcp_server/http_transport.rs，桌面与 Android 共用）。
 # 纯 Rust 实现，Android 交叉编译无额外原生依赖。
 axum = { version = "^0.8", default-features = false, features = ["http1", "json", "tokio"] }

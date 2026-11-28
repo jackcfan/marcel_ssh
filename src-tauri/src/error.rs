@@ -14,6 +14,8 @@ use serde::Serialize;
 pub enum KeyAuthCode {
     /// 本设备未保存 SSH 登录密码
     NeedsPassword,
+    /// 堡垒机连接需要 OTP 验证码，但本设备未保存 OTP 种子
+    NeedsOtp,
     /// 私钥文件不存在或已被移动
     KeyNotFound,
     /// 私钥读不出来（权限不足、内容损坏、不是文本）
@@ -29,6 +31,8 @@ pub enum KeyAuthCode {
     /// 服务器拒绝了这份凭据：私钥流程里是这把密钥，密码流程里是这份密码。
     /// 两条流程共用这一档，前端据此决定"要不要让用户重输"（见枚举文档）。
     Rejected,
+    /// 堡垒机的 OTP 验证码被服务器拒绝（密码已经通过，第一因子没问题）。
+    OtpRejected,
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -90,6 +94,13 @@ impl AppError {
         Self::KeyAuth {
             code: KeyAuthCode::NeedsPassword,
             message: "本设备未保存 SSH 密码，请输入密码".into(),
+        }
+    }
+
+    pub(crate) fn needs_otp() -> Self {
+        Self::KeyAuth {
+            code: KeyAuthCode::NeedsOtp,
+            message: "本设备未保存 OTP 种子，请输入 OTP 验证码".into(),
         }
     }
 }
@@ -260,6 +271,7 @@ mod tests {
     fn every_key_auth_code_round_trips_as_snake_case() {
         for (code, expected) in [
             (KeyAuthCode::NeedsPassword, "needs_password"),
+            (KeyAuthCode::NeedsOtp, "needs_otp"),
             (KeyAuthCode::KeyNotFound, "key_not_found"),
             (KeyAuthCode::KeyUnreadable, "key_unreadable"),
             (KeyAuthCode::NeedsPassphrase, "needs_passphrase"),
@@ -267,6 +279,7 @@ mod tests {
             (KeyAuthCode::UnsupportedKey, "unsupported_key"),
             (KeyAuthCode::KeyMissingFromStore, "key_missing_from_store"),
             (KeyAuthCode::Rejected, "rejected"),
+            (KeyAuthCode::OtpRejected, "otp_rejected"),
         ] {
             let v = serde_json::to_value(code).expect("code should serialize");
             assert_eq!(v.as_str(), Some(expected));

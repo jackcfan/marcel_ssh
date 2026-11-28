@@ -9,6 +9,7 @@ vi.mock("./tauri", () => ({
   savePassphrase: vi.fn().mockResolvedValue(undefined),
   saveJumpPassword: vi.fn().mockResolvedValue(undefined),
   saveJumpPassphrase: vi.fn().mockResolvedValue(undefined),
+  saveBastionPassword: vi.fn().mockResolvedValue(undefined),
   listKeys: vi.fn().mockResolvedValue([]),
 }));
 import * as tauri from "./tauri";
@@ -32,6 +33,7 @@ function setup() {
     connect: vi.fn().mockResolvedValue("session"),
     connectWithSavedPassword: vi.fn().mockResolvedValue("session"),
     connectWithSavedPassphrase: vi.fn().mockResolvedValue("session"),
+    connectBastion: vi.fn().mockResolvedValue("session"),
     promptPassword: vi.fn(),
     promptMismatch: vi.fn(),
     onSessionEstablished: vi.fn(),
@@ -110,5 +112,72 @@ describe("连接中的凭据恢复", () => {
         }),
       }),
     );
+  });
+});
+
+describe("堡垒机连接", () => {
+  const bastionConn: SavedConnection = {
+    id: "bastion1",
+    name: "堡垒机",
+    host: "10.11.6.27",
+    port: 7850,
+    username: "gitlab-runner",
+    authMethod: "Password",
+    connectionType: "bastion",
+    bastionHost: "10.11.0.3",
+    bastionUsername: "gang.wu",
+    targetAddress: "10.11.6.27",
+    targetAccount: "gitlab-runner",
+  };
+
+  it("无 OTP 种子：弹 OTP，提交后带码重连", async () => {
+    const { deps, flow } = setup();
+    vi.mocked(deps.connectBastion)
+      .mockRejectedValueOnce(failure("needs_otp"))
+      .mockResolvedValueOnce("session");
+    await flow.handleConnect(bastionConn);
+    expect(deps.connectBastion).toHaveBeenCalledWith(
+      "bastion1",
+      expect.any(String),
+      undefined,
+      false,
+    );
+    const prompt = vi.mocked(deps.promptPassword).mock.calls[0][0];
+    expect(prompt.title).toBe("OTP 验证码");
+    await prompt.onSubmit("123456");
+    expect(deps.connectBastion).toHaveBeenLastCalledWith(
+      "bastion1",
+      expect.any(String),
+      "123456",
+      false,
+    );
+    expect(deps.onSessionEstablished).toHaveBeenCalledWith("bastion1", "session");
+  });
+
+  it("OTP 码被拒：弹窗提示并复问", async () => {
+    const { deps, flow } = setup();
+    vi.mocked(deps.connectBastion)
+      .mockRejectedValueOnce(failure("otp_rejected"))
+      .mockResolvedValueOnce("session");
+    await flow.handleConnect(bastionConn);
+    const prompt = vi.mocked(deps.promptPassword).mock.calls[0][0];
+    expect(prompt.title).toBe("OTP 验证码");
+    expect(prompt.description).toContain("错误或已过期");
+    await prompt.onSubmit("654321");
+    expect(deps.onSessionEstablished).toHaveBeenCalledWith("bastion1", "session");
+  });
+
+  it("密码被拒：复问密码，不是 OTP", async () => {
+    const { deps, flow } = setup();
+    vi.mocked(deps.connectBastion)
+      .mockRejectedValueOnce(failure("rejected"))
+      .mockResolvedValueOnce("session");
+    await flow.handleConnect(bastionConn);
+    const prompt = vi.mocked(deps.promptPassword).mock.calls[0][0];
+    expect(prompt.title).toBe("堡垒机密码");
+    expect(prompt.description).toContain("被服务器拒绝");
+    await prompt.onSubmit("new-password");
+    expect(tauri.saveBastionPassword).toHaveBeenCalledWith("bastion1", "new-password");
+    expect(deps.onSessionEstablished).toHaveBeenCalledWith("bastion1", "session");
   });
 });

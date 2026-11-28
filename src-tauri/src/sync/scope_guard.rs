@@ -155,6 +155,12 @@ fn connections_sample() -> Value {
         jump_key_path: Some("/home/u/.ssh/jump".into()),
         jump_key_id: Some("key-2".into()),
         remote_platform: None,
+        connection_type: None,
+        bastion_host: None,
+        bastion_port: None,
+        bastion_username: None,
+        target_address: None,
+        target_account: None,
     });
     serde_json::to_value(&store).expect("连接可序列化")
 }

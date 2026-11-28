@@ -2,6 +2,7 @@ import { useEffect, useState } from 'react';
 import {
   ArrowLeft,
   Bookmark,
+  Copy,
   Loader2,
   Pencil,
   Plus,
@@ -28,6 +29,7 @@ import { isDebugConnection } from '@/lib/debugServer';
 import { formatConnLabel } from '@/lib/privacy';
 import RemotePlatformBadge from '@/components/connection/RemotePlatformBadge';
 import type { SavedConnection } from '@/lib/types';
+import { copyConnectionSecrets } from '@/lib/tauri';
 import { openMemorySettings } from '@/lib/memoryNav';
 import { useMemoryStore } from '@/stores/memoryStore';
 import { useHostMemoryCount } from '@/components/memory/useHostMemoryCount';
@@ -72,6 +74,7 @@ export default function MobileConnectionList({
   const connectWithSavedPassphrase = useSessionStore(
     (s) => s.connectWithSavedPassphrase,
   );
+  const connectBastion = useSessionStore((s) => s.connectBastion);
   const disconnect = useSessionStore((s) => s.disconnect);
   const { onConnected, onDisconnected } = useSessionLifecycle();
   const { prompt: promptPassword, Prompt: PasswordPromptEl } =
@@ -99,6 +102,8 @@ export default function MobileConnectionList({
   const [editingConnection, setEditingConnection] = useState<
     SavedConnection | undefined
   >(undefined);
+  /** 「复制连接」时被复制的那条连接的 id；保存时把它的密钥复制到新连接。 */
+  const [duplicateSourceId, setDuplicateSourceId] = useState<string | null>(null);
   const [deleteTarget, setDeleteTarget] = useState<SavedConnection | null>(
     null,
   );
@@ -193,6 +198,7 @@ export default function MobileConnectionList({
     connect,
     connectWithSavedPassword,
     connectWithSavedPassphrase,
+    connectBastion,
     promptPassword,
     promptMismatch: mismatch.prompt,
     onSessionEstablished: (connId, sessionId) => {
@@ -227,11 +233,31 @@ export default function MobileConnectionList({
     setFormOpen(true);
   };
 
+  /** 复制一条连接：用一份新 id 打开表单（预填原值），保存后连同密钥成为新连接。 */
+  const duplicateConnection = (conn: SavedConnection) => {
+    setDuplicateSourceId(conn.id);
+    setEditingConnection({
+      ...conn,
+      id: crypto.randomUUID(),
+      name: `${conn.name} 副本`,
+      lastConnected: undefined,
+    });
+    setFormOpen(true);
+  };
+
   const handleSaveConnection = async (saved: SavedConnection) => {
     setLocalError(null);
+    if (duplicateSourceId) {
+      try {
+        await copyConnectionSecrets(duplicateSourceId, saved.id);
+      } catch (err) {
+        console.warn('复制密钥失败:', err);
+      }
+    }
     await addConnection(saved);
     setFormOpen(false);
     setEditingConnection(undefined);
+    setDuplicateSourceId(null);
   };
 
   const handleDeleteConnection = async () => {
@@ -500,6 +526,15 @@ export default function MobileConnectionList({
                           >
                             <Pencil className="h-4 w-4" />
                           </button>}
+                          {!isDebugConnection(conn.id) && <button
+                            type="button"
+                            data-nodrag
+                            onClick={() => duplicateConnection(conn)}
+                            className="flex h-8 w-8 flex-shrink-0 items-center justify-center rounded-lg text-fg-secondary active:bg-state-soft"
+                            aria-label={`复制 ${conn.name}`}
+                          >
+                            <Copy className="h-4 w-4" />
+                          </button>}
                           <button
                             type="button"
                             data-nodrag
@@ -541,6 +576,7 @@ export default function MobileConnectionList({
         onCancel={() => {
           setFormOpen(false);
           setEditingConnection(undefined);
+          setDuplicateSourceId(null);
         }}
         // 浮层保存后即关闭，它自己那条提示活不到用户看见；交给本页这条既有红条说。
         onSecretSaveError={setLocalError}

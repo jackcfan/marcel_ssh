@@ -14,7 +14,7 @@ use zeroize::Zeroizing;
 
 use crate::emit_event;
 use crate::error::{AppError, KeyAuthCode};
-use crate::ssh::auth::AuthMethod;
+use crate::ssh::auth::{AuthMethod, OtpCredential};
 use crate::ssh::key_material;
 use crate::ssh::key_store;
 use crate::ssh::known_hosts::{KnownHostsStore, VerifyOutcome};
@@ -47,6 +47,18 @@ pub struct ConnectionConfig {
     /// direct-tcpip to the target, then handshake SSH over that stream.
     #[serde(default)]
     pub jump: Option<crate::ssh::auth::JumpConfig>,
+    /// 堡垒机连接的逻辑目标（真正要操作的那台机器）。有值时会话的 host/username 报目标机，
+    /// 而不是堡垒机端点。
+    #[serde(default)]
+    pub bastion_target: Option<BastionTarget>,
+}
+
+/// 堡垒机连接的逻辑目标：真正要操作的那台机器的地址与账号。
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct BastionTarget {
+    pub host: String,
+    pub username: String,
 }
 
 impl fmt::Debug for ConnectionConfig {
@@ -59,6 +71,7 @@ impl fmt::Debug for ConnectionConfig {
             .field("connection_id", &self.connection_id)
             .field("trust_new_host_key", &self.trust_new_host_key)
             .field("jump", &self.jump)
+            .field("bastion_target", &self.bastion_target)
             .finish()
     }
 }
@@ -199,6 +212,12 @@ impl SshManager {
         let port = config.port;
         let username = config.username.clone();
         let connection_id = config.connection_id.clone();
+        // 堡垒机有目标机时，会话元数据（Agent/MCP 的「我在哪台机器」）报目标机，
+        // 而不是堡垒机端点；无目标（落到菜单）时退回堡垒机。
+        let (logical_host, logical_username) = match &config.bastion_target {
+            Some(target) => (target.host.clone(), target.username.clone()),
+            None => (host.clone(), username.clone()),
+        };
 
         log::info!(
             "SSH connecting to {}@{}:{} jump={:?} (session={})",
@@ -303,6 +322,8 @@ impl SshManager {
         let login_password = match &config.auth_method {
             AuthMethod::Password { password } => Some(Zeroizing::new(password.clone())),
             AuthMethod::PrivateKey { .. } => None,
+            // 堡垒机的密码不能当作目标机的 sudo 密码，不进回退。
+            AuthMethod::PasswordWithOtp { .. } => None,
         };
 
         // 交互式终端通道。无头模式（MCP 等外部入口）**不需要**：外部调用只用
@@ -343,9 +364,9 @@ impl SshManager {
             login_password,
             sudo_passwords: Default::default(),
             id: session_id.clone(),
-            host: host.clone(),
+            host: logical_host,
             port,
-            username: username.clone(),
+            username: logical_username,
             connection_id,
             headless,
             generation,
@@ -602,6 +623,49 @@ impl SshManager {
                     other => other.success(),
                 }
             }
+            AuthMethod::PasswordWithOtp { password, otp } => {
+                let first = handle
+                    .authenticate_password(username, password)
+                    .await
+                    .map_err(|e| AppError::Ssh(format!("密码认证错误: {}", e)))?;
+                match first {
+                    // 密码通过后服务器返回 partial success、列出 keyboard-interactive：
+                    // 那是 OTP 提示，用 TOTP（种子现算）或用户输入的码回答。
+                    // `partial_success: true` 是门闩：密码被**完全拒绝**时服务器也会在
+                    // `remaining_methods` 里列出 keyboard-interactive，但那时绝不能再走 OTP
+                    // （否则会把 OTP 填进「密码」提示，用户被永远困在 OTP 重输里）。
+                    AuthResult::Failure {
+                        remaining_methods,
+                        partial_success: true,
+                        ..
+                    } if remaining_methods.contains(&MethodKind::KeyboardInteractive) => {
+                        let code = match otp {
+                            OtpCredential::Seed { seed } => {
+                                let now = std::time::SystemTime::now()
+                                    .duration_since(std::time::UNIX_EPOCH)
+                                    .map_err(|_| {
+                                        AppError::Ssh("系统时间早于 Unix 纪元".into())
+                                    })?
+                                    .as_secs();
+                                crate::ssh::totp::totp_code(seed, now)
+                                    .map_err(AppError::Ssh)?
+                            }
+                            OtpCredential::Code { code } => code.clone(),
+                        };
+                        if Self::authenticate_keyboard_interactive_otp(handle, username, &code)
+                            .await?
+                        {
+                            true
+                        } else {
+                            return Err(AppError::KeyAuth {
+                                code: KeyAuthCode::OtpRejected,
+                                message: "OTP 验证码错误或已过期".into(),
+                            });
+                        }
+                    }
+                    other => other.success(),
+                }
+            }
             AuthMethod::PrivateKey {
                 key_id,
                 key_path,
@@ -656,6 +720,10 @@ impl SshManager {
                     code: KeyAuthCode::Rejected,
                     message: "认证失败：用户名或密码错误".into(),
                 },
+                AuthMethod::PasswordWithOtp { .. } => AppError::KeyAuth {
+                    code: KeyAuthCode::Rejected,
+                    message: "认证失败：用户名、密码或 OTP 验证码错误".into(),
+                },
                 AuthMethod::PrivateKey { .. } => AppError::KeyAuth {
                     code: KeyAuthCode::Rejected,
                     message: "服务器拒绝了这把密钥。请确认它对应的公钥已加到服务器的 authorized_keys 里、用户名正确；如果你最近换过密钥文件，请在连接设置里重新导入——应用用的可能是导入时那份。"
@@ -685,6 +753,36 @@ impl SshManager {
                 KeyboardInteractiveAuthResponse::Failure { .. } => return Ok(false),
                 KeyboardInteractiveAuthResponse::InfoRequest { prompts, .. } => {
                     let answers = prompts.iter().map(|_| password.to_string()).collect();
+                    response = handle
+                        .authenticate_keyboard_interactive_respond(answers)
+                        .await
+                        .map_err(to_err)?;
+                }
+            }
+        }
+        Ok(matches!(response, KeyboardInteractiveAuthResponse::Success))
+    }
+
+    /// 用 OTP 走 keyboard-interactive：服务器每问一轮（`InfoRequest`），就给每个
+    /// 提示填这份 OTP。与 [`Self::authenticate_keyboard_interactive`] 的区别只是
+    /// 答案填的是 OTP 而不是密码（堡垒机密码通过后的第二因子）。
+    async fn authenticate_keyboard_interactive_otp(
+        handle: &mut client::Handle<Client>,
+        username: &str,
+        otp: &str,
+    ) -> Result<bool, AppError> {
+        const MAX_ROUNDS: usize = 4;
+        let to_err = |e: russh::Error| AppError::Ssh(format!("密码认证错误: {}", e));
+        let mut response = handle
+            .authenticate_keyboard_interactive_start(username, None)
+            .await
+            .map_err(to_err)?;
+        for _ in 0..MAX_ROUNDS {
+            match response {
+                KeyboardInteractiveAuthResponse::Success => return Ok(true),
+                KeyboardInteractiveAuthResponse::Failure { .. } => return Ok(false),
+                KeyboardInteractiveAuthResponse::InfoRequest { prompts, .. } => {
+                    let answers = prompts.iter().map(|_| otp.to_string()).collect();
                     response = handle
                         .authenticate_keyboard_interactive_respond(answers)
                         .await
@@ -1975,5 +2073,89 @@ mod keyboard_interactive_tests {
             ),
             "回退失败后仍要给出结构化的『密码被拒』，前端据此重新追问：{err:?}"
         );
+    }
+}
+
+/// 只开 keyboard-interactive、期待 OTP 的服务端：验证 OTP 认证辅助函数。
+/// 完整「密码 → OTP」两段认证在真实 JumpServer 上由 Task 8 端到端覆盖（russh 服务端
+/// 不便表达 password 之后接 keyboard-interactive 的 partial-auth 状态）。
+#[cfg(test)]
+mod otp_auth_tests {
+    use std::borrow::Cow;
+
+    use russh::server::{self, Auth, Response};
+    use russh::MethodSet;
+
+    use super::*;
+
+    const OTP_PROMPTS: &[(Cow<'static, str>, bool)] = &[(Cow::Borrowed("OTP: "), false)];
+
+    struct OtpOnly;
+
+    impl server::Handler for OtpOnly {
+        type Error = russh::Error;
+
+        async fn auth_keyboard_interactive<'a>(
+            &'a mut self,
+            _user: &str,
+            _submethods: &str,
+            response: Option<Response<'a>>,
+        ) -> Result<Auth, Self::Error> {
+            match response {
+                None => Ok(Auth::Partial {
+                    name: Cow::Borrowed(""),
+                    instructions: Cow::Borrowed(""),
+                    prompts: Cow::Borrowed(OTP_PROMPTS),
+                }),
+                Some(mut answers) => {
+                    let ok = answers.next().is_some_and(|a| &a[..] == b"123456");
+                    Ok(if ok { Auth::Accept } else { Auth::reject() })
+                }
+            }
+        }
+    }
+
+    async fn connect() -> client::Handle<Client> {
+        let (client_io, server_io) = tokio::io::duplex(64 * 1024);
+        let key = russh::keys::ssh_key::private::Ed25519Keypair::from_seed(&[17; 32]);
+        let config = server::Config {
+            keys: vec![key.into()],
+            methods: MethodSet::from(&[MethodKind::KeyboardInteractive][..]),
+            ..Default::default()
+        };
+        tokio::spawn(async move {
+            let session = server::run_stream(Arc::new(config), server_io, OtpOnly)
+                .await
+                .unwrap();
+            let _ = session.await;
+        });
+        let client = Client {
+            host: "127.0.0.1".into(),
+            port: 22,
+            store: KnownHostsStore::in_memory(),
+            trust_new: true,
+            verdict: Arc::new(TokioMutex::new(None)),
+            tofu_record_error: Arc::new(TokioMutex::new(None)),
+        };
+        client::connect_stream(Arc::new(client::Config::default()), client_io, client)
+            .await
+            .unwrap()
+    }
+
+    #[tokio::test]
+    async fn otp_keyboard_interactive_authenticates_with_the_otp_code() {
+        let mut handle = connect().await;
+        SshManager::authenticate_keyboard_interactive_otp(&mut handle, "tester", "123456")
+            .await
+            .expect("OTP 正确应通过");
+    }
+
+    #[tokio::test]
+    async fn wrong_otp_is_rejected() {
+        let mut handle = connect().await;
+        assert!(matches!(
+            SshManager::authenticate_keyboard_interactive_otp(&mut handle, "tester", "000000").await,
+            Ok(false)
+        ));
     }
 }

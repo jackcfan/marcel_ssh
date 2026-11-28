@@ -111,6 +111,17 @@ export default function MobileConnectionForm({
   const [hasJumpPassword, setHasJumpPassword] = useState(false);
   const [hasJumpPassphrase, setHasJumpPassphrase] = useState(false);
 
+  // Bastion (JumpServer)
+  const [connectionType, setConnectionType] = useState('');
+  const [bastionHost, setBastionHost] = useState('');
+  const [bastionPort, setBastionPort] = useState(DEFAULT_PORT);
+  const [bastionPortInput, setBastionPortInput] = useState(String(DEFAULT_PORT));
+  const [bastionUsername, setBastionUsername] = useState('');
+  const [targetAddress, setTargetAddress] = useState('');
+  const [targetAccount, setTargetAccount] = useState('');
+  const [bastionPassword, setBastionPassword] = useState('');
+  const [bastionOtpSeed, setBastionOtpSeed] = useState('');
+
   const connections = useConnectionStore((s) => s.connections);
 
   // Re-init form state each time the sheet opens (create vs edit).
@@ -147,6 +158,16 @@ export default function MobileConnectionForm({
     setJumpPassphrase('');
     setHasJumpPassword(false);
     setHasJumpPassphrase(false);
+    setConnectionType(connection?.connectionType ?? '');
+    setBastionHost(connection?.bastionHost ?? '');
+    const bPort = connection?.bastionPort ?? DEFAULT_PORT;
+    setBastionPort(bPort);
+    setBastionPortInput(String(bPort));
+    setBastionUsername(connection?.bastionUsername ?? '');
+    setTargetAddress(connection?.targetAddress ?? '');
+    setTargetAccount(connection?.targetAccount ?? '');
+    setBastionPassword('');
+    setBastionOtpSeed('');
   }, [open, connection]);
 
   // 密钥库列表：进入表单时载入；密钥库浮层关闭后重载（期间可能刚导入或删过）
@@ -240,6 +261,12 @@ export default function MobileConnectionForm({
       jumpAuthMethod,
       jumpKeyId,
       jumpKeyPath,
+      connectionType,
+      bastionHost,
+      bastionUsername,
+      bastionPort,
+      targetAddress,
+      targetAccount,
     });
 
   const validate = (): boolean => {
@@ -260,6 +287,12 @@ export default function MobileConnectionForm({
       jumpKeyPath,
       jumpPassword,
       hasJumpPassword,
+      connectionType,
+      bastionHost,
+      bastionUsername,
+      bastionPort,
+      targetAddress,
+      targetAccount,
     });
     setErrors(next);
     return Object.keys(next).length === 0;
@@ -270,6 +303,17 @@ export default function MobileConnectionForm({
 
   /** Persist secrets to keychain (best-effort, same semantics as desktop). */
   const persistSecrets = async (id: string) => {
+    if (connectionType === 'bastion') {
+      if (bastionPassword) {
+        await tauri.saveBastionPassword(id, bastionPassword);
+      }
+      if (bastionOtpSeed.trim()) {
+        await tauri.saveBastionOtpSeed(id, bastionOtpSeed.trim());
+      } else if (connection?.id) {
+        await tauri.deleteBastionOtpSeed(id);
+      }
+      return;
+    }
     if (secret) {
       if (authMethod === 'Password') {
         await tauri.savePassword(id, secret);
@@ -366,6 +410,22 @@ export default function MobileConnectionForm({
           />
         </Field>
 
+        <Field label="连接类型">
+          <MobileSelect
+            ariaLabel="连接类型"
+            title="连接类型"
+            value={connectionType}
+            onChange={setConnectionType}
+            className={inputClass}
+            options={[
+              { value: '', label: '普通 SSH' },
+              { value: 'bastion', label: '堡垒机（JumpServer）' },
+            ]}
+          />
+        </Field>
+
+        {connectionType !== 'bastion' && (
+          <>
         <div className="grid grid-cols-3 gap-2">
           <div className="col-span-2">
             <Field label="主机" error={errors.host}>
@@ -634,6 +694,116 @@ export default function MobileConnectionForm({
             </div>
           </Field>
         )}
+        </>
+      )}
+
+      {connectionType === 'bastion' && (
+        <>
+          <div className="grid grid-cols-3 gap-2">
+            <div className="col-span-2">
+              <Field label="堡垒机主机" error={errors.bastionHost}>
+                <input
+                  type="text"
+                  value={bastionHost}
+                  onChange={(e) => setBastionHost(e.target.value)}
+                  placeholder="192.168.1.100"
+                  autoCapitalize="off"
+                  autoCorrect="off"
+                  spellCheck={false}
+                  className={errors.bastionHost ? inputErrorClass : inputClass}
+                />
+              </Field>
+            </div>
+            <Field label="端口" error={errors.bastionPort}>
+              <input
+                type="number"
+                inputMode="numeric"
+                value={bastionPortInput}
+                onChange={(e) => {
+                  const val = e.target.value;
+                  setBastionPortInput(val);
+                  const parsed = parsePortInput(val);
+                  if (parsed !== null) setBastionPort(parsed);
+                }}
+                onBlur={() => {
+                  if (shouldResetPortOnBlur(bastionPortInput)) {
+                    setBastionPortInput(String(DEFAULT_PORT));
+                    setBastionPort(DEFAULT_PORT);
+                  }
+                }}
+                className={errors.bastionPort ? inputErrorClass : inputClass}
+              />
+            </Field>
+          </div>
+
+          <Field label="堡垒机用户名" error={errors.bastionUsername}>
+            <input
+              type="text"
+              value={bastionUsername}
+              onChange={(e) => setBastionUsername(e.target.value)}
+              placeholder="堡垒机账号"
+              autoCapitalize="off"
+              autoCorrect="off"
+              spellCheck={false}
+              className={errors.bastionUsername ? inputErrorClass : inputClass}
+            />
+          </Field>
+
+          <Field label="堡垒机密码">
+            <input
+              type="password"
+              value={bastionPassword}
+              onChange={(e) => setBastionPassword(e.target.value)}
+              placeholder={connection?.id ? '留空则保持不变' : '登录密码'}
+              autoComplete="new-password"
+              className={inputClass}
+            />
+          </Field>
+
+          <Field label="OTP 种子（可选，base32）">
+            <input
+              type="text"
+              value={bastionOtpSeed}
+              onChange={(e) => setBastionOtpSeed(e.target.value)}
+              placeholder="有则自动算验证码，没有则连接时手输"
+              autoCapitalize="off"
+              autoCorrect="off"
+              spellCheck={false}
+              className={inputClass}
+            />
+          </Field>
+
+          <div className="grid grid-cols-2 gap-2">
+            <Field label="目标地址（可选）" error={errors.targetAddress}>
+              <input
+                type="text"
+                value={targetAddress}
+                onChange={(e) => setTargetAddress(e.target.value)}
+                placeholder="192.168.1.100"
+                autoCapitalize="off"
+                autoCorrect="off"
+                spellCheck={false}
+                className={errors.targetAddress ? inputErrorClass : inputClass}
+              />
+            </Field>
+            <Field label="目标账号（可选）">
+              <input
+                type="text"
+                value={targetAccount}
+                onChange={(e) => setTargetAccount(e.target.value)}
+                placeholder="目标机账号"
+                autoCapitalize="off"
+                autoCorrect="off"
+                spellCheck={false}
+                className={inputClass}
+              />
+            </Field>
+          </div>
+          <p className="text-caption leading-relaxed text-fg-tertiary">
+            填了目标地址和账号会直达目标机；都不填则登录后停在堡垒机菜单。
+          </p>
+        </>
+      )}
 
         <Field label="分组（可选）">
           <input
@@ -645,6 +815,8 @@ export default function MobileConnectionForm({
           />
         </Field>
 
+        {connectionType !== 'bastion' && (
+          <>
         {/* Jump host (ProxyJump) */}
         <div className="rounded-xl border border-edge-subtle bg-surface/40">
           <button
@@ -842,6 +1014,8 @@ export default function MobileConnectionForm({
             </div>
           )}
         </div>
+          </>
+        )}
       </div>
 
       {/* 私钥库：选文件 / 粘贴内容 / 重命名 / 删除都在同一个界面里。

@@ -25,6 +25,12 @@ interface SessionState {
     connLabel: string,
     trustNewHostKey?: boolean,
   ) => Promise<string>;
+  connectBastion: (
+    connectionId: string,
+    connLabel: string,
+    otpCode?: string,
+    trustNewHostKey?: boolean,
+  ) => Promise<string>;
   reconnect: (sessionId: string, trustNewHostKey?: boolean) => Promise<void>;
   disconnect: (sessionId: string) => Promise<void>;
   setActiveSession: (sessionId: string | null) => void;
@@ -264,6 +270,62 @@ export const useSessionStore = create<SessionState>((set, get) => ({
     try {
       const sessionId = await tauri.connectWithSavedPassphrase(
         connectionId,
+        trustNewHostKey,
+      );
+
+      set((state) => {
+        const updated = { ...state.sessions };
+        delete updated[tempId];
+        updated[sessionId] = {
+          ...session,
+          id: sessionId,
+          status: "connected",
+        };
+        return { sessions: updated, activeSessionId: sessionId };
+      });
+      await attachSessionStatusListener(sessionId);
+      await reconcileSessionSnapshot(sessionId);
+      identifyRemotePlatform(sessionId, session.configId);
+      return sessionId;
+    } catch (err) {
+      const errorMessage = getErrorMessage(err);
+      set((state) => {
+        const updated = { ...state.sessions };
+        const existing = updated[tempId];
+        if (existing) {
+          updated[tempId] = { ...existing, status: "error", errorMessage };
+        }
+        return { sessions: updated };
+      });
+      throw err;
+    }
+  },
+
+  connectBastion: async (
+    connectionId: string,
+    connLabel: string,
+    otpCode?: string,
+    trustNewHostKey = false,
+  ) => {
+    if (isDebugConnection(connectionId)) return get().connectDebugServer();
+    const tempId = allocateSessionSlot(get().sessions, connectionId);
+    const session: Session = {
+      id: tempId,
+      connectionId: connLabel,
+      status: "connecting",
+      createdAt: new Date().toISOString(),
+      configId: connectionId,
+    };
+
+    set((state) => ({
+      sessions: { ...state.sessions, [tempId]: session },
+      activeSessionId: tempId,
+    }));
+
+    try {
+      const sessionId = await tauri.connectBastion(
+        connectionId,
+        otpCode,
         trustNewHostKey,
       );
 

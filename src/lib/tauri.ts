@@ -934,6 +934,59 @@ export async function deletePassphrase(connectionId: string): Promise<void> {
   return invoke("config_delete_passphrase", { connectionId });
 }
 
+// 堡垒机（JumpServer）连接
+
+export async function saveBastionPassword(
+  connectionId: string,
+  password: string,
+): Promise<void> {
+  return invoke("config_save_bastion_password", { connectionId, password });
+}
+
+export async function hasBastionPassword(connectionId: string): Promise<boolean> {
+  return invoke<boolean>("config_has_bastion_password", { connectionId });
+}
+
+export async function deleteBastionPassword(connectionId: string): Promise<void> {
+  return invoke("config_delete_bastion_password", { connectionId });
+}
+
+export async function saveBastionOtpSeed(
+  connectionId: string,
+  seed: string,
+): Promise<void> {
+  return invoke("config_save_bastion_otp_seed", { connectionId, seed });
+}
+
+export async function hasBastionOtpSeed(connectionId: string): Promise<boolean> {
+  return invoke<boolean>("config_has_bastion_otp_seed", { connectionId });
+}
+
+export async function deleteBastionOtpSeed(connectionId: string): Promise<void> {
+  return invoke("config_delete_bastion_otp_seed", { connectionId });
+}
+
+/** 复制连接时把原连接的密钥（密码/口令/OTP 种子等）复制到新连接，只补空缺不覆盖。 */
+export async function copyConnectionSecrets(
+  sourceId: string,
+  targetId: string,
+): Promise<void> {
+  return invoke("config_copy_connection_secrets", { sourceId, targetId });
+}
+
+/** 连接一个堡垒机连接；无种子时把弹窗索取的一次性 OTP 码传进来。 */
+export async function connectBastion(
+  connectionId: string,
+  otpCode?: string,
+  trustNewHostKey = false,
+): Promise<string> {
+  return invoke<string>("ssh_connect_bastion", {
+    connectionId,
+    otpCode: otpCode ?? null,
+    trustNewHostKey,
+  });
+}
+
 // 私钥库（已导入的私钥）
 //
 // 安全：这些命令只进出元数据（名字 / 算法 / 指纹 / 是否带密码），私钥正文只在

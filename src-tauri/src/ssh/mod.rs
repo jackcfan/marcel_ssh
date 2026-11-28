@@ -3,6 +3,7 @@ pub mod key_material;
 pub mod key_store;
 pub mod known_hosts;
 pub(crate) mod sftp_extract;
+mod totp;
 
 mod client;
 mod manager;
@@ -15,6 +16,6 @@ pub(crate) mod sudo_test_support;
 pub(crate) mod test_support;
 
 pub mod connection {
-    pub use super::manager::{ConnectionConfig, SessionInfo, SshManager, SshStatus};
+    pub use super::manager::{BastionTarget, ConnectionConfig, SessionInfo, SshManager, SshStatus};
     pub use super::session::SshConnection;
 }

@@ -7,6 +7,7 @@ import { useHostKeyMismatch } from '@/hooks/useHostKeyMismatch';
 import { usePrivacyMode } from '@/hooks/usePrivacyMode';
 import { useCardReveal } from '@/hooks/useCardReveal';
 import { formatConnLabel } from '@/lib/privacy';
+import { copyConnectionSecrets } from '@/lib/tauri';
 import {
   loadCollapsedGroups,
   removeCollapsedGroup,
@@ -121,6 +122,7 @@ export default function ConnectionList() {
   const connect = useSessionStore((s) => s.connect);
   const connectWithSavedPassword = useSessionStore((s) => s.connectWithSavedPassword);
   const connectWithSavedPassphrase = useSessionStore((s) => s.connectWithSavedPassphrase);
+  const connectBastion = useSessionStore((s) => s.connectBastion);
   const { onConnected } = useSessionLifecycle();
   const privacyMode = usePrivacyMode();
   // 卡片入场：冷启动时「转圈 → 卡片」依次浮现；判定细则见 hooks/useCardReveal
@@ -143,6 +145,8 @@ export default function ConnectionList() {
   const [formOpen, setFormOpen] = useState(false);
   const [editingConnection, setEditingConnection] =
     useState<SavedConnection | undefined>(undefined);
+  /** 「复制连接」时被复制的那条连接的 id；保存时把它的密钥复制到新连接。 */
+  const [duplicateSourceId, setDuplicateSourceId] = useState<string | null>(null);
   /**
    * 连接前的本地错误（如"这条连接存的认证方式已不支持"）。
    *
@@ -703,6 +707,7 @@ export default function ConnectionList() {
     connect,
     connectWithSavedPassword,
     connectWithSavedPassphrase,
+    connectBastion,
     promptPassword,
     promptMismatch: mismatch.prompt,
     onSessionEstablished: (connId, sessionId) => {
@@ -782,9 +787,17 @@ export default function ConnectionList() {
   };
 
   const handleSave = async (saved: SavedConnection) => {
+    if (duplicateSourceId) {
+      try {
+        await copyConnectionSecrets(duplicateSourceId, saved.id);
+      } catch (err) {
+        console.warn('复制密钥失败:', err);
+      }
+    }
     await addConnection(saved);
     setFormOpen(false);
     setEditingConnection(undefined);
+    setDuplicateSourceId(null);
   };
 
   const openNewConnectionForm = () => {
@@ -794,6 +807,19 @@ export default function ConnectionList() {
 
   const openEditForm = (conn: SavedConnection) => {
     setEditingConnection(conn);
+    setFormOpen(true);
+    closeContextMenu();
+  };
+
+  /** 复制一条连接：用一份新 id 打开表单（预填原值），保存后连同密钥成为新连接。 */
+  const duplicateConnection = (conn: SavedConnection) => {
+    setDuplicateSourceId(conn.id);
+    setEditingConnection({
+      ...conn,
+      id: crypto.randomUUID(),
+      name: `${conn.name} 副本`,
+      lastConnected: undefined,
+    });
     setFormOpen(true);
     closeContextMenu();
   };
@@ -826,6 +852,10 @@ export default function ConnectionList() {
         ...(!isDebugConnection(contextMenu.connection.id) ? [{
           label: '编辑',
           onClick: () => openEditForm(contextMenu.connection),
+        }] : []),
+        ...(!isDebugConnection(contextMenu.connection.id) ? [{
+          label: '复制',
+          onClick: () => duplicateConnection(contextMenu.connection),
         }] : []),
         ...(!isDebugConnection(contextMenu.connection.id) ? [{
           label: '这台机器的记忆',
@@ -1120,6 +1150,7 @@ export default function ConnectionList() {
         onClose={() => {
           setFormOpen(false);
           setEditingConnection(undefined);
+          setDuplicateSourceId(null);
         }}
         title={editingConnection ? '编辑连接' : '新建连接'}
       >
@@ -1129,6 +1160,7 @@ export default function ConnectionList() {
           onCancel={() => {
             setFormOpen(false);
             setEditingConnection(undefined);
+            setDuplicateSourceId(null);
           }}
           // 表单保存后即关闭，自己那条提示活不到用户看见；交给列表这条既有红条说。
           onSecretsSaveError={setLocalError}

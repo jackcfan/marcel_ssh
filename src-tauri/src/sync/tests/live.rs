@@ -119,6 +119,7 @@ impl crate::sync::storage::SftpConnector for LiveSftpConnector {
                 connection_id: None,
                 trust_new_host_key: false,
                 jump: None,
+                bastion_target: None,
             })
             .await
     }
@@ -266,6 +267,7 @@ impl crate::sync::storage::SftpConnector for TestSftpConnector {
                 connection_id: None,
                 trust_new_host_key: false,
                 jump: None,
+                bastion_target: None,
             })
             .await
     }

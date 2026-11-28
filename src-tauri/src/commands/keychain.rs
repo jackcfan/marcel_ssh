@@ -101,6 +101,68 @@ pub async fn config_delete_jump_passphrase(connection_id: String) -> Result<(), 
     keychain::delete(&SecretSlot::JumpKeyPassphrase(connection_id))
 }
 
+/// Save bastion-host password (`bastion:{connection_id}`).
+#[tauri::command]
+pub async fn config_save_bastion_password(
+    connection_id: String,
+    password: String,
+) -> Result<(), AppError> {
+    keychain::set(&SecretSlot::BastionPassword(connection_id), &password)
+}
+
+/// Check whether a bastion-host password is stored.
+#[tauri::command]
+pub async fn config_has_bastion_password(connection_id: String) -> Result<bool, AppError> {
+    keychain::has(&SecretSlot::BastionPassword(connection_id))
+}
+
+/// Remove bastion-host password from keychain.
+#[tauri::command]
+pub async fn config_delete_bastion_password(connection_id: String) -> Result<(), AppError> {
+    keychain::delete(&SecretSlot::BastionPassword(connection_id))
+}
+
+/// Save bastion OTP seed (`bastion:otp:{connection_id}`). 有它则连接时自动算 TOTP。
+#[tauri::command]
+pub async fn config_save_bastion_otp_seed(
+    connection_id: String,
+    seed: String,
+) -> Result<(), AppError> {
+    keychain::set(&SecretSlot::BastionOtpSeed(connection_id), &seed)
+}
+
+/// Check whether a bastion OTP seed is stored.
+#[tauri::command]
+pub async fn config_has_bastion_otp_seed(connection_id: String) -> Result<bool, AppError> {
+    keychain::has(&SecretSlot::BastionOtpSeed(connection_id))
+}
+
+/// Remove bastion OTP seed from keychain.
+#[tauri::command]
+pub async fn config_delete_bastion_otp_seed(connection_id: String) -> Result<(), AppError> {
+    keychain::delete(&SecretSlot::BastionOtpSeed(connection_id))
+}
+
+/// 把一条连接的密钥复制到另一条（只补 target 里空缺的槽位，不覆盖用户新填的）。
+/// 用于「复制连接」：新连接继承原连接的密码 / 私钥口令 / 跳板机 / 堡垒机 / OTP 种子。
+#[tauri::command]
+pub async fn config_copy_connection_secrets(
+    source_id: String,
+    target_id: String,
+) -> Result<(), AppError> {
+    let source = SecretSlot::for_connection(&source_id);
+    let target = SecretSlot::for_connection(&target_id);
+    for (src, dst) in source.into_iter().zip(target.into_iter()) {
+        if keychain::has(&dst)? {
+            continue;
+        }
+        if let Some(secret) = keychain::get(&src)? {
+            keychain::set(&dst, &secret)?;
+        }
+    }
+    Ok(())
+}
+
 /// Save a per-channel LLM API key to the system keychain.
 /// 多渠道模型服务：每个渠道独立密钥，account = `llm_channel_{channel_id}`。
 #[tauri::command]

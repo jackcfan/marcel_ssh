@@ -5,8 +5,8 @@ use crate::config::connections::SavedConnection;
 use crate::config::keychain::{self, SecretSlot};
 use crate::emit_event;
 use crate::error::AppError;
-use crate::ssh::auth::{AuthMethod, JumpConfig};
-use crate::ssh::connection::ConnectionConfig;
+use crate::ssh::auth::{AuthMethod, JumpConfig, OtpCredential};
+use crate::ssh::connection::{BastionTarget, ConnectionConfig};
 use crate::AppState;
 use serde_json::json;
 use std::time::Duration;
@@ -99,6 +99,10 @@ fn clone_auth_method(auth: &AuthMethod) -> AuthMethod {
         AuthMethod::Password { password } => AuthMethod::Password {
             password: password.clone(),
         },
+        AuthMethod::PasswordWithOtp { password, otp } => AuthMethod::PasswordWithOtp {
+            password: password.clone(),
+            otp: otp.clone(),
+        },
         AuthMethod::PrivateKey {
             key_id,
             key_path,
@@ -109,6 +113,83 @@ fn clone_auth_method(auth: &AuthMethod) -> AuthMethod {
             passphrase: passphrase.clone(),
         },
     }
+}
+
+/// 拼堡垒机的 SSH 登录名：target 账号与地址**都**非空（trim 后）才拼 `@账号@地址`，
+/// 否则只返回堡垒机用户名。
+pub fn compose_bastion_username(
+    bastion_username: &str,
+    target_account: Option<&str>,
+    target_address: Option<&str>,
+) -> String {
+    let account = target_account.map(str::trim).filter(|s| !s.is_empty());
+    let address = target_address.map(str::trim).filter(|s| !s.is_empty());
+    match (account, address) {
+        (Some(account), Some(address)) => format!("{bastion_username}@{account}@{address}"),
+        _ => bastion_username.to_string(),
+    }
+}
+
+/// 从已保存的堡垒机连接 + 密钥链组装运行时连接配置。
+///
+/// 有 OTP 种子则用 `OtpCredential::Seed`（连接时现算码）；否则用 `otp_code`（前端弹窗
+/// 索取的一次性码）；两者都没有返回 `needs_otp`。目标地址与账号成对给出时设置
+/// `bastion_target`，让会话元数据报目标机。
+pub(crate) fn build_bastion_connection_config(
+    saved: &SavedConnection,
+    connection_id: &str,
+    otp_code: Option<String>,
+    trust_new_host_key: bool,
+) -> Result<ConnectionConfig, AppError> {
+    let host = saved
+        .bastion_host
+        .clone()
+        .filter(|h| !h.is_empty())
+        .ok_or_else(|| AppError::Config("堡垒机主机地址不能为空".into()))?;
+    let port = saved.bastion_port.unwrap_or(22);
+    let bastion_username = saved
+        .bastion_username
+        .clone()
+        .filter(|u| !u.is_empty())
+        .ok_or_else(|| AppError::Config("堡垒机用户名不能为空".into()))?;
+    let password = keychain::get(&SecretSlot::BastionPassword(connection_id.to_string()))?
+        .ok_or_else(AppError::needs_password)?;
+    // 用户这次亲手输入的码优先于保存的种子：种子被轮换/打错时，手输一个能救回来。
+    let otp = match otp_code {
+        Some(code) => OtpCredential::Code { code },
+        None => match keychain::get(&SecretSlot::BastionOtpSeed(connection_id.to_string()))? {
+            Some(seed) => OtpCredential::Seed { seed },
+            None => return Err(AppError::needs_otp()),
+        },
+    };
+    let target_address = saved
+        .target_address
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let target_account = saved
+        .target_account
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let username = compose_bastion_username(&bastion_username, target_account, target_address);
+    let bastion_target = match (target_address, target_account) {
+        (Some(address), Some(account)) => Some(BastionTarget {
+            host: address.to_string(),
+            username: account.to_string(),
+        }),
+        _ => None,
+    };
+    Ok(ConnectionConfig {
+        host,
+        port,
+        username,
+        auth_method: AuthMethod::PasswordWithOtp { password, otp },
+        connection_id: Some(connection_id.to_string()),
+        trust_new_host_key,
+        jump: None,
+        bastion_target,
+    })
 }
 
 /// 组装私钥认证方式：优先密钥库 id（导入进来的私钥），否则回落到手填的文件路径。
@@ -192,6 +273,32 @@ pub async fn ssh_connect(
             }
         }
     }
+    state.ssh_manager.connect(config, app).await
+}
+
+/// 连接一个堡垒机连接：从密钥链读堡垒机密码与 OTP 种子，按组合用户名直达目标机。
+/// 无种子时用 `otp_code`（前端弹窗索取）；两者都没有则返回 `needs_otp`。
+#[tauri::command]
+pub async fn ssh_connect_bastion(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    connection_id: String,
+    otp_code: Option<String>,
+    trust_new_host_key: Option<bool>,
+) -> Result<String, AppError> {
+    let saved = {
+        let store = state.connection_store.read().await;
+        store
+            .get_by_id(&connection_id)
+            .ok_or_else(|| AppError::Config(format!("未找到连接: {}", connection_id)))?
+            .clone()
+    };
+    let config = build_bastion_connection_config(
+        &saved,
+        &connection_id,
+        otp_code,
+        trust_new_host_key.unwrap_or(false),
+    )?;
     state.ssh_manager.connect(config, app).await
 }
 
@@ -394,6 +501,7 @@ pub async fn ssh_connect_with_saved_password(
         connection_id: Some(connection_id),
         trust_new_host_key: trust_new_host_key.unwrap_or(false),
         jump,
+        bastion_target: None,
     };
 
     state.ssh_manager.connect(config, app).await
@@ -437,6 +545,7 @@ pub async fn ssh_connect_with_saved_passphrase(
         connection_id: Some(connection_id),
         trust_new_host_key: trust_new_host_key.unwrap_or(false),
         jump,
+        bastion_target: None,
     };
 
     state.ssh_manager.connect(config, app).await
@@ -462,6 +571,9 @@ pub(crate) fn build_saved_connection_config(
     connection_id: &str,
     trust_new_host_key: bool,
 ) -> Result<ConnectionConfig, AppError> {
+    if saved.connection_type.as_deref() == Some("bastion") {
+        return build_bastion_connection_config(saved, connection_id, None, trust_new_host_key);
+    }
     let auth_method = match saved.auth_method.as_str() {
         "Password" => {
             let password = keychain::get(&SecretSlot::SshPassword(connection_id.to_string()))?
@@ -491,6 +603,7 @@ pub(crate) fn build_saved_connection_config(
         connection_id: Some(connection_id.to_string()),
         trust_new_host_key,
         jump,
+        bastion_target: None,
     })
 }
 
@@ -518,4 +631,36 @@ pub async fn ssh_reconnect(
         build_saved_connection_config(&saved, &connection_id, trust_new_host_key.unwrap_or(false))?;
 
     state.ssh_manager.reconnect(session_id, config, app).await
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// 组合用户名：target 账号与地址**都**非空才拼 `@账号@地址`，否则只返回堡垒机用户名。
+    #[test]
+    fn compose_bastion_username_composes_or_falls_back() {
+        assert_eq!(
+            compose_bastion_username("gang.wu", Some("gitlab-runner"), Some("10.11.6.27")),
+            "gang.wu@gitlab-runner@10.11.6.27"
+        );
+        assert_eq!(compose_bastion_username("gang.wu", None, None), "gang.wu");
+        assert_eq!(
+            compose_bastion_username("gang.wu", Some("gitlab-runner"), None),
+            "gang.wu"
+        );
+        assert_eq!(
+            compose_bastion_username("gang.wu", None, Some("10.11.6.27")),
+            "gang.wu"
+        );
+        // 空串 / 纯空白当作没填，绝不拼出 `user@@`
+        assert_eq!(
+            compose_bastion_username("gang.wu", Some(""), Some("10.11.6.27")),
+            "gang.wu"
+        );
+        assert_eq!(
+            compose_bastion_username("gang.wu", Some("  "), Some("  ")),
+            "gang.wu"
+        );
+    }
 }

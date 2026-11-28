@@ -28,6 +28,13 @@ export interface ConnectionFormValues {
   jumpPassword: string;
   /** 编辑模式下跳板机密码是否已存过（存过则留空 = 保持不变） */
   hasJumpPassword: boolean;
+  /** 连接类型：'' = 普通，'bastion' = 堡垒机 */
+  connectionType: string;
+  bastionHost: string;
+  bastionUsername: string;
+  bastionPort: number;
+  targetAddress: string;
+  targetAccount: string;
 }
 
 /**
@@ -41,6 +48,17 @@ export function validateConnectionForm(
 ): Record<string, string> {
   const errors: Record<string, string> = {};
   if (!values.name.trim()) errors.name = '名称为必填项';
+  if (values.connectionType === 'bastion') {
+    if (!values.bastionHost.trim()) errors.bastionHost = '堡垒机主机为必填项';
+    if (!values.bastionUsername.trim()) errors.bastionUsername = '堡垒机用户名为必填项';
+    if (values.bastionPort < 1 || values.bastionPort > 65535) {
+      errors.bastionPort = '端口必须在 1-65535 之间';
+    }
+    if (!!values.targetAddress.trim() !== !!values.targetAccount.trim()) {
+      errors.targetAddress = '目标地址与账号需同时填写';
+    }
+    return errors;
+  }
   if (!values.host.trim()) errors.host = '主机为必填项';
   if (!values.username.trim()) errors.username = '用户名为必填项';
   if (values.port < 1 || values.port > 65535) {
@@ -91,6 +109,12 @@ export interface ConnectionFormDraft {
   jumpAuthMethod: JumpAuthMethod;
   jumpKeyId: string;
   jumpKeyPath: string;
+  connectionType: string;
+  bastionHost: string;
+  bastionUsername: string;
+  bastionPort: number;
+  targetAddress: string;
+  targetAccount: string;
 }
 
 /**
@@ -103,6 +127,29 @@ export interface ConnectionFormDraft {
  * - 编辑时目标主机未改就继承自动识别的远端系统；改主机则清掉旧标识
  */
 export function buildSavedConnection(draft: ConnectionFormDraft): SavedConnection {
+  if (draft.connectionType === 'bastion') {
+    const bastionHost = draft.bastionHost.trim();
+    const bastionUsername = draft.bastionUsername.trim();
+    const targetAddress = draft.targetAddress.trim();
+    const targetAccount = draft.targetAccount.trim();
+    return {
+      id: draft.existing?.id ?? crypto.randomUUID(),
+      name: draft.name.trim(),
+      // host/username 只作列表展示：有目标机显示目标机，否则显示堡垒机。
+      host: targetAddress || bastionHost,
+      port: draft.bastionPort,
+      username: targetAccount || bastionUsername,
+      authMethod: 'Password',
+      group: draft.group.trim() || undefined,
+      lastConnected: draft.existing?.lastConnected,
+      connectionType: 'bastion',
+      bastionHost,
+      bastionPort: draft.bastionPort,
+      bastionUsername,
+      targetAddress: targetAddress || undefined,
+      targetAccount: targetAccount || undefined,
+    };
+  }
   const host = draft.host.trim();
   const keepsSameTarget = Boolean(
     draft.existing && host.toLowerCase() === draft.existing.host.trim().toLowerCase(),

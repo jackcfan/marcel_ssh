@@ -66,6 +66,13 @@ export interface ConnectFlowDeps {
     connLabel: string,
     trustNewHostKey?: boolean,
   ) => Promise<string>;
+  /** 堡垒机连接：无种子时把弹窗索取的一次性 OTP 码传进来。 */
+  connectBastion: (
+    connectionId: string,
+    connLabel: string,
+    otpCode?: string,
+    trustNewHostKey?: boolean,
+  ) => Promise<string>;
   /** useConnectWithPassword 的 prompt（SSH 密码 / 私钥密码共用一个浮层）。 */
   promptPassword: (config: CredentialPrompt) => void;
   /** useHostKeyMismatch 的 prompt。 */
@@ -106,6 +113,7 @@ export function createConnectFlow(deps: ConnectFlowDeps) {
     connect,
     connectWithSavedPassword,
     connectWithSavedPassphrase,
+    connectBastion,
     promptPassword,
     promptMismatch,
     onSessionEstablished,
@@ -242,6 +250,82 @@ export function createConnectFlow(deps: ConnectFlowDeps) {
     });
   };
 
+  /** 堡垒机连接：一次尝试，按后端原因码决定下一步（缺密码 / 缺 OTP / 码错 / 主机密钥）。 */
+  const attemptBastion = async (conn: SavedConnection, otpCode?: string, trust = false) => {
+    const connLabel = formatConnLabel(conn.username, conn.host, conn.port, privacyMode);
+    beforeAttempt(conn.id, { clearLocalError: true });
+    try {
+      await beforeSessionConnect();
+      const sessionId = await connectBastion(conn.id, connLabel, otpCode, trust);
+      onSessionEstablished(conn.id, sessionId);
+    } catch (err) {
+      const m = asHostKeyMismatch(parseAppError(err));
+      if (m && !trust) {
+        promptMismatch({ data: m, onTrust: () => attemptBastion(conn, otpCode, true) });
+        return;
+      }
+      const code = parseAppError(err).data?.code;
+      if (code === 'needs_password') {
+        promptForBastionPassword(conn);
+        return;
+      }
+      if (code === 'needs_otp') {
+        promptForOtp(conn, false);
+        return;
+      }
+      if (code === 'rejected') {
+        // 密码（第一因子）被拒：复问密码，不是 OTP。
+        promptForBastionPassword(conn, true);
+        return;
+      }
+      if (code === 'otp_rejected') {
+        promptForOtp(conn, true);
+        return;
+      }
+      reportFailure(err, 'doConnect');
+    } finally {
+      afterAttempt();
+    }
+  };
+
+  /** 追问堡垒机登录密码（存进 `bastion:{id}` 槽位，不是普通连接密码）。 */
+  const promptForBastionPassword = (conn: SavedConnection, rejected = false) => {
+    promptPassword({
+      title: '堡垒机密码',
+      description:
+        `连接到堡垒机 ${formatConnLabel(conn.bastionUsername ?? conn.username, conn.bastionHost ?? conn.host, conn.bastionPort ?? 22, privacyMode)}。密码会加密保存在本设备。` +
+        (rejected ? '上次的密码被服务器拒绝，请重新输入。' : ''),
+      onSubmit: async (password) => {
+        let saveWarning: string | null = null;
+        try {
+          await tauri.saveBastionPassword(conn.id, password);
+        } catch (err) {
+          console.warn('保存堡垒机密码失败:', err);
+          saveWarning = secretSaveFailedMessage('堡垒机密码', err, 'connect');
+        }
+        await attemptBastion(conn);
+        if (saveWarning) setLocalError((prev) => prev ?? saveWarning);
+      },
+    });
+  };
+
+  /** 追问 OTP 验证码（一次性，不落盘）。 */
+  const promptForOtp = (conn: SavedConnection, rejected = false) => {
+    promptPassword({
+      title: 'OTP 验证码',
+      description:
+        `连接到堡垒机 ${formatConnLabel(conn.bastionUsername ?? conn.username, conn.bastionHost ?? conn.host, conn.bastionPort ?? 22, privacyMode)}。` +
+        (rejected ? '上次的验证码错误或已过期，请输入新的。' : ''),
+      onSubmit: async (code) => {
+        await attemptBastion(conn, code);
+      },
+    });
+  };
+
+  const handleBastionConnect = async (conn: SavedConnection) => {
+    await attemptBastion(conn);
+  };
+
   /**
    * Click handler for a saved connection. For password-auth connections,
    * checks if a password is saved in the OS keychain. If so, connects via
@@ -252,6 +336,10 @@ export function createConnectFlow(deps: ConnectFlowDeps) {
     setLocalError(null);
     if (isDebugConnection(connection.id)) {
       onDebugConnect(connection);
+      return;
+    }
+    if (connection.connectionType === 'bastion') {
+      await handleBastionConnect(connection);
       return;
     }
     if (connection.authMethod === 'Password') {

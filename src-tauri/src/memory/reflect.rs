@@ -1097,6 +1097,12 @@ mod tests {
             jump_key_path: None,
             jump_key_id: None,
             remote_platform: None,
+            connection_type: None,
+            bastion_host: None,
+            bastion_port: None,
+            bastion_username: None,
+            target_address: None,
+            target_account: None,
         };
         let conns = vec![mk("a", "web"), mk("b", "db"), mk("c", "db")];
         let cur = from_connections(&conns, Some("a"));

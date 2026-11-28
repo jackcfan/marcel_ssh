@@ -22,6 +22,21 @@ pub enum AuthMethod {
         key_path: Option<String>,
         passphrase: Option<String>,
     },
+    /// 堡垒机的密码 + OTP 双因子认证。
+    PasswordWithOtp {
+        password: String,
+        otp: OtpCredential,
+    },
+}
+
+/// OTP 凭据：堡垒机认证的第二因子。
+#[derive(Clone, Deserialize)]
+#[serde(tag = "type", rename_all_fields = "camelCase")]
+pub enum OtpCredential {
+    /// TOTP 种子（base32），认证时按当前时间现算 6 位码。
+    Seed { seed: String },
+    /// 用户亲手输入的 6 位一次性码（无种子时）。
+    Code { code: String },
 }
 
 /// Runtime ProxyJump configuration (credentials included).
@@ -60,6 +75,26 @@ impl fmt::Debug for AuthMethod {
                 .field("key_path", key_path)
                 .field("passphrase", &"***")
                 .finish_non_exhaustive(),
+            AuthMethod::PasswordWithOtp { .. } => f
+                .debug_struct("AuthMethod::PasswordWithOtp")
+                .field("password", &"***")
+                .field("otp", &"***")
+                .finish_non_exhaustive(),
+        }
+    }
+}
+
+impl fmt::Debug for OtpCredential {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            OtpCredential::Seed { .. } => f
+                .debug_struct("OtpCredential::Seed")
+                .field("seed", &"***")
+                .finish_non_exhaustive(),
+            OtpCredential::Code { .. } => f
+                .debug_struct("OtpCredential::Code")
+                .field("code", &"***")
+                .finish_non_exhaustive(),
         }
     }
 }
@@ -70,6 +105,9 @@ impl Drop for AuthMethod {
             AuthMethod::Password { password } => {
                 password.zeroize();
             }
+            AuthMethod::PasswordWithOtp { password, .. } => {
+                password.zeroize();
+            }
             AuthMethod::PrivateKey {
                 passphrase: Some(p),
                 ..
@@ -77,6 +115,15 @@ impl Drop for AuthMethod {
                 p.zeroize();
             }
             _ => {}
+        }
+    }
+}
+
+impl Drop for OtpCredential {
+    fn drop(&mut self) {
+        match self {
+            OtpCredential::Seed { seed } => seed.zeroize(),
+            OtpCredential::Code { code } => code.zeroize(),
         }
     }
 }

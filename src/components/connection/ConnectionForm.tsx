@@ -90,6 +90,19 @@ export default function ConnectionForm({
   const [hasJumpPassphrase, setHasJumpPassphrase] = useState(false);
   const [jumpCredDirty, setJumpCredDirty] = useState(false);
 
+  // Bastion (JumpServer)
+  const [connectionType, setConnectionType] = useState(connection?.connectionType ?? '');
+  const [bastionHost, setBastionHost] = useState(connection?.bastionHost ?? '');
+  const [bastionPort, setBastionPort] = useState(connection?.bastionPort ?? DEFAULT_PORT);
+  const [bastionPortInput, setBastionPortInput] = useState(
+    String(connection?.bastionPort ?? DEFAULT_PORT),
+  );
+  const [bastionUsername, setBastionUsername] = useState(connection?.bastionUsername ?? '');
+  const [targetAddress, setTargetAddress] = useState(connection?.targetAddress ?? '');
+  const [targetAccount, setTargetAccount] = useState(connection?.targetAccount ?? '');
+  const [bastionPassword, setBastionPassword] = useState('');
+  const [bastionOtpSeed, setBastionOtpSeed] = useState('');
+
   const connections = useConnectionStore((s) => s.connections);
 
   // 密钥库列表：进入表单时载入；密钥库弹层关闭后重载（期间可能刚导入或删过）。
@@ -175,6 +188,12 @@ export default function ConnectionForm({
       jumpAuthMethod,
       jumpKeyId,
       jumpKeyPath,
+      connectionType,
+      bastionHost,
+      bastionUsername,
+      bastionPort,
+      targetAddress,
+      targetAccount,
     });
 
   const validate = (): boolean => {
@@ -195,6 +214,12 @@ export default function ConnectionForm({
       jumpKeyPath,
       jumpPassword,
       hasJumpPassword,
+      connectionType,
+      bastionHost,
+      bastionUsername,
+      bastionPort,
+      targetAddress,
+      targetAccount,
     });
     setErrors(next);
     return Object.keys(next).length === 0;
@@ -204,6 +229,18 @@ export default function ConnectionForm({
   const keyUsage = (id: string) => keyUsageCount(connections, id);
 
   const persistSecrets = async (id: string) => {
+    if (connectionType === 'bastion') {
+      if (bastionPassword) {
+        await tauri.saveBastionPassword(id, bastionPassword);
+      }
+      if (bastionOtpSeed.trim()) {
+        await tauri.saveBastionOtpSeed(id, bastionOtpSeed.trim());
+      } else if (connection?.id) {
+        // 用户清空了种子：删掉旧条目（幂等）
+        await tauri.deleteBastionOtpSeed(id);
+      }
+      return;
+    }
     // 主连接的密钥密码：只在用户这次真的填了才写，留空表示"保持已保存的那把"
     if (authMethod === 'PrivateKey' && passphrase) {
       await tauri.savePassphrase(id, passphrase);
@@ -303,7 +340,25 @@ export default function ConnectionForm({
         error={errors.name}
       />
 
-      <div className="grid grid-cols-3 gap-3">
+      <div>
+        <label className="block text-meta font-medium text-fg-secondary mb-1">
+          连接类型
+        </label>
+        <Select
+          className="w-full"
+          ariaLabel="连接类型"
+          value={connectionType}
+          onChange={setConnectionType}
+          options={[
+            { value: '', label: '普通 SSH' },
+            { value: 'bastion', label: '堡垒机（JumpServer）' },
+          ]}
+        />
+      </div>
+
+      {connectionType !== 'bastion' && (
+        <>
+          <div className="grid grid-cols-3 gap-3">
         <div className="col-span-2">
           <Input
             label="主机"
@@ -550,6 +605,85 @@ export default function ConnectionForm({
           )}
         </>
       )}
+        </>
+      )}
+
+      {connectionType === 'bastion' && (
+        <>
+          <div className="grid grid-cols-3 gap-3">
+            <div className="col-span-2">
+              <Input
+                label="堡垒机主机"
+                value={bastionHost}
+                onChange={(e) => setBastionHost(e.target.value)}
+                placeholder="192.168.1.100"
+                error={errors.bastionHost}
+              />
+            </div>
+            <Input
+              label="堡垒机端口"
+              type="number"
+              value={bastionPortInput}
+              onChange={(e) => {
+                const val = e.target.value;
+                setBastionPortInput(val);
+                const parsed = parsePortInput(val);
+                if (parsed !== null) setBastionPort(parsed);
+              }}
+              onBlur={() => {
+                if (shouldResetPortOnBlur(bastionPortInput)) {
+                  setBastionPortInput(String(DEFAULT_PORT));
+                  setBastionPort(DEFAULT_PORT);
+                }
+              }}
+              error={errors.bastionPort}
+            />
+          </div>
+
+          <Input
+            label="堡垒机用户名"
+            value={bastionUsername}
+            onChange={(e) => setBastionUsername(e.target.value)}
+            placeholder="堡垒机账号"
+            error={errors.bastionUsername}
+          />
+
+          <Input
+            label="堡垒机密码"
+            type="password"
+            value={bastionPassword}
+            onChange={(e) => setBastionPassword(e.target.value)}
+            placeholder={connection?.id ? '留空则保持不变' : '登录密码'}
+            autoComplete="new-password"
+          />
+
+          <Input
+            label="OTP 种子（可选，base32）"
+            value={bastionOtpSeed}
+            onChange={(e) => setBastionOtpSeed(e.target.value)}
+            placeholder="有则自动算验证码，没有则连接时手输"
+          />
+
+          <div className="grid grid-cols-2 gap-3">
+            <Input
+              label="目标地址（可选）"
+              value={targetAddress}
+              onChange={(e) => setTargetAddress(e.target.value)}
+              placeholder="192.168.1.100"
+              error={errors.targetAddress}
+            />
+            <Input
+              label="目标账号（可选）"
+              value={targetAccount}
+              onChange={(e) => setTargetAccount(e.target.value)}
+              placeholder="目标机账号"
+            />
+          </div>
+          <p className="text-meta text-fg-tertiary">
+            填了目标地址和账号会直达目标机；都不填则登录后停在堡垒机菜单。
+          </p>
+        </>
+      )}
 
       <Input
         label="分组（可选）"
@@ -558,8 +692,10 @@ export default function ConnectionForm({
         placeholder="生产环境"
       />
 
-      {/* Jump host (ProxyJump) */}
-      <div className="rounded-xl border border-field-edge">
+      {connectionType !== 'bastion' && (
+        <>
+          {/* Jump host (ProxyJump) */}
+          <div className="rounded-xl border border-field-edge">
         <button
           type="button"
           onClick={() => setUseJump((v) => !v)}
@@ -757,6 +893,8 @@ export default function ConnectionForm({
           </div>
         )}
       </div>
+        </>
+      )}
 
       {/* Actions */}
       <div className="flex justify-end gap-2 pt-2">
