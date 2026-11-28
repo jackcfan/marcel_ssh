@@ -95,6 +95,8 @@ export interface ConversationState {
     conversationId: string,
     messageId: string,
   ) => Promise<{ prompt: string; removedCount: number; imagePaths: string[]; userInput?: UserInputMetadata }>;
+  /** 清空会话全部消息（后端删库+图片，前端清内存/plan/turn-fold），保留会话条目与草稿。 */
+  clearConversation: (conversationId: string) => Promise<void>;
   clearConnectionConversations: (connectionId: string) => void;
   loadConnectionConversations: (connectionId: string) => Promise<void>;
   /** 将 UI 上的 active 对话切换到指定 SSH session / connection */
@@ -1036,6 +1038,21 @@ export const useConversationStore = create<ConversationState>((set, get) => ({
       imagePaths: target.imagePaths ?? [],
       ...(userInput ? { userInput } : {}),
     };
+  },
+
+  clearConversation: async (conversationId: string) => {
+    // busy 守卫（与 compact 同口径）：任务在跑 / 压缩中一律拒绝，避免消息被清空后
+    // 又被迟到的任务写入。`/` 菜单本就不会在忙时唤出，这里再兜一道底。
+    if (conversationIsBusy(conversationId)) {
+      throw new Error('会话正在运行，请先停止任务再清空');
+    }
+    await tauri.agentClearConversation(conversationId);
+    set((state) => ({
+      messages: { ...state.messages, [conversationId]: [] },
+      hasEarlierMessages: { ...state.hasEarlierMessages, [conversationId]: false },
+    }));
+    useTaskStore.getState().clearPlansByConversation(conversationId);
+    useTurnFoldStore.getState().clearConversation(conversationId);
   },
 
   clearConnectionConversations: (connectionId: string) => {

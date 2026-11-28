@@ -8,7 +8,7 @@ import type { AgentMode, Skill } from '@/lib/types';
 
 export type MenuEntry =
   | { kind: 'header'; title: string }
-  | { kind: 'command'; id: 'toggle-mode' | 'compact' | 'fork'; label: string; keywords: string[]; hint?: string }
+  | { kind: 'command'; id: 'toggle-mode' | 'compact' | 'fork' | 'clear'; label: string; keywords: string[]; hint?: string }
   | { kind: 'skill'; skill: Skill }
   | { kind: 'mode'; mode: (typeof AGENT_MODES)[number] };
 
@@ -71,6 +71,14 @@ export function buildAgentCommandEntries(opts: {
       label: '分叉会话',
       keywords: FORK_KEYWORDS,
       hint: '复制到新会话继续，原会话不变',
+    });
+  }
+  if (matchesCommand('清空上下文', ['清空', 'clear', 'context', '上下文', '重置'], q)) {
+    commandEntries.push({
+      kind: 'command',
+      id: 'clear',
+      label: '清空上下文',
+      keywords: ['清空', 'clear', 'context', '上下文', '重置'],
     });
   }
   // 内置 skill 供 AI 调用，不进 `/` 插入面板；用户 skill 按手动排序展示

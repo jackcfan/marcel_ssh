@@ -43,12 +43,14 @@ interface AgentCommandMenuProps {
   onCompact: () => void;
   /** 选中「分叉会话」：把当前会话整份复制成新会话并切过去 */
   onFork: () => void;
+  /** 选中「清空上下文」：清空当前会话全部消息，从头开始 */
+  onClear: () => void;
   onClose: () => void;
 }
 
 const AgentCommandMenu = forwardRef<AgentCommandMenuHandle, AgentCommandMenuProps>(
   function AgentCommandMenu(
-    { open, query, currentMode, onSelectMode, onPickSkill, selectedSkillIds, onCompact, onFork, onClose },
+    { open, query, currentMode, onSelectMode, onPickSkill, selectedSkillIds, onCompact, onFork, onClear, onClose },
     ref,
   ) {
     const [activeIndex, setActiveIndex] = useState(0);
@@ -110,9 +112,10 @@ const AgentCommandMenu = forwardRef<AgentCommandMenuHandle, AgentCommandMenuProp
           setActiveIndex(0);
           return;
         }
-        // compact / fork：先关面板（清掉 "/xxx"），再由调用方触发
+        // compact / fork / clear：先关面板（清掉 "/xxx"），再由调用方触发
         onClose();
         if (entry.id === 'fork') onFork();
+        else if (entry.id === 'clear') onClear();
         else onCompact();
         return;
       }

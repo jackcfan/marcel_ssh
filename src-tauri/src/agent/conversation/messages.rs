@@ -799,6 +799,27 @@ impl ConversationDb {
         Ok(deleted)
     }
 
+    /// 清空会话全部消息（含库外图片目录），并失效可读历史缓存。返回删除条数。
+    /// 会话行保留（与「删除会话」不同）；消息删除**不加**同步捕获抑制——会话行仍在，
+    /// 删除要像 `delete_messages_from_timestamp` 那样逐条同步到其它设备。
+    pub fn clear_conversation_messages(&self, conversation_id: &str) -> RusqliteResult<usize> {
+        let deleted = {
+            let mut conn = self.conn.lock().unwrap();
+            let tx = conn.transaction()?;
+            let deleted = tx.execute(
+                "DELETE FROM messages WHERE conversation_id = ?1",
+                [conversation_id],
+            )?;
+            Self::touch_at(&tx, conversation_id, &Utc::now().to_rfc3339())?;
+            tx.commit()?;
+            deleted
+        };
+        // 图片目录在库外（image_store 分桶），整会话回收，避免孤儿文件。
+        crate::agent::image_store::delete_conversation_images(conversation_id);
+        self.invalidate_readable_history(conversation_id);
+        Ok(deleted)
+    }
+
     /// 替换会话的全部消息（删除旧的 + 插入新的）。
     /// 用于跨设备同步 pull 时整体覆盖会话消息。
     pub fn replace_messages(
@@ -1024,6 +1045,73 @@ mod tests {
         assert!(exists(&keep_path), "pre-truncate image should remain");
         assert!(exists(&target_path), "rollback target image should remain");
         assert!(!exists(&later_path), "later-turn image should be deleted");
+    }
+
+    #[test]
+    fn clear_conversation_messages_deletes_all_messages() {
+        let db = create_test_db();
+        let conv = db.create_conversation("conn_1", "Clear").unwrap();
+        db.save_message(&conv.id, "user", "u1", "2026-01-01T00:00:00Z", None, None)
+            .unwrap();
+        db.save_message(&conv.id, "assistant", "a1", "2026-01-01T00:00:01Z", None, None)
+            .unwrap();
+        db.save_message(&conv.id, "tool", "t1", "2026-01-01T00:00:02Z", None, None)
+            .unwrap();
+
+        let deleted = db.clear_conversation_messages(&conv.id).unwrap();
+        assert_eq!(deleted, 3);
+        assert_eq!(db.load_messages(&conv.id).unwrap().len(), 0);
+    }
+
+    #[test]
+    fn clear_conversation_messages_deletes_images() {
+        use crate::agent::image_store;
+        use tempfile::tempdir;
+
+        // image_store 的 IMAGES_ROOT 是进程级全局（OnceLock），与其它 image 测试串行。
+        let _guard = image_store::test_lock();
+        let dir = tempdir().unwrap();
+        image_store::init(dir.path());
+        let db = create_test_db();
+        let conv = db.create_conversation("conn_1", "ClearImg").unwrap();
+        let path = image_store::save_image_bytes(&conv.id, "m0", 0, b"bytes").unwrap();
+        db.save_message_with_images(
+            &conv.id,
+            "user",
+            "with img",
+            "2026-01-01T00:00:00Z",
+            None,
+            None,
+            Some(&format!(r#"["{}"]"#, path)),
+        )
+        .unwrap();
+
+        db.clear_conversation_messages(&conv.id).unwrap();
+        assert!(!image_store::absolute_path(&path).map(|p| p.exists()).unwrap_or(false));
+    }
+
+    #[test]
+    fn clear_conversation_messages_invalidates_readable_history() {
+        let db = create_test_db();
+        let conv = db.create_conversation("conn_1", "ClearCompact").unwrap();
+        db.save_message(&conv.id, "user", "u1", "2026-01-01T00:00:00Z", None, None)
+            .unwrap();
+        db.save_message(&conv.id, "tool", "t1", "2026-01-01T00:00:01Z", None, None)
+            .unwrap();
+        let rows = db.load_messages(&conv.id).unwrap();
+        let span_end = rows[1].clone();
+        db.commit_compaction(
+            &conv.id,
+            &[],
+            "【上下文已压缩】summary",
+            &span_end.created_at.to_rfc3339(),
+            &span_end.timestamp,
+        )
+        .unwrap();
+        assert!(db.has_readable_history(&conv.id).unwrap());
+
+        db.clear_conversation_messages(&conv.id).unwrap();
+        assert!(!db.has_readable_history(&conv.id).unwrap());
     }
 
     #[test]

@@ -32,7 +32,7 @@ describe('buildAgentCommandEntries', () => {
     const headers = entries.filter((e) => e.kind === 'header').map((e) => e.title);
     expect(headers).toEqual(['命令', 'SKILL']);
     const commands = entries.filter((e) => e.kind === 'command').map((e) => e.id);
-    expect(commands).toEqual(['toggle-mode', 'compact', 'fork']);
+    expect(commands).toEqual(['toggle-mode', 'compact', 'fork', 'clear']);
     const skillNames = entries
       .filter((e) => e.kind === 'skill')
       .map((e) => (e.kind === 'skill' ? e.skill.name : ''));
@@ -60,6 +60,17 @@ describe('buildAgentCommandEntries', () => {
     });
     const commands = entries.filter((e) => e.kind === 'command').map((e) => e.id);
     expect(commands).toEqual(['toggle-mode']);
+  });
+
+  it('filters clear command by keyword', () => {
+    const entries = buildAgentCommandEntries({
+      modeSubmenu: false,
+      query: '清空',
+      skills,
+      currentModeLabel: 'AGENT',
+    });
+    const commands = entries.filter((e) => e.kind === 'command').map((e) => e.id);
+    expect(commands).toEqual(['clear']);
   });
 
   it('filters skills by name or description', () => {

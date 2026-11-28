@@ -28,6 +28,7 @@ const {
   agentArchiveConversation,
   agentUnarchiveConversation,
   agentListArchivedConversations,
+  agentClearConversation,
   listen,
 } = vi.hoisted(() => ({
   agentListConversationsByConnection: vi.fn(),
@@ -45,6 +46,7 @@ const {
   agentArchiveConversation: vi.fn(),
   agentUnarchiveConversation: vi.fn(),
   agentListArchivedConversations: vi.fn(),
+  agentClearConversation: vi.fn(),
   listen: vi.fn(),
 }));
 
@@ -64,6 +66,7 @@ vi.mock('@/lib/tauri', () => ({
   agentArchiveConversation,
   agentUnarchiveConversation,
   agentListArchivedConversations,
+  agentClearConversation,
 }));
 
 // compactConversation 经 attachStreamListener 订阅 `agent://stream/{taskId}`；
@@ -142,6 +145,33 @@ describe('conversationStore', () => {
 
     expect(useConversationStore.getState().messages['conv-1']).toHaveLength(0);
     expect(useConversationStore.getState().messages['conv-2']).toHaveLength(1);
+  });
+
+  it('clearConversation 清空消息与 plan、保留会话条目', async () => {
+    const conv: AgentConversation = {
+      id: 'c1',
+      connectionId: 'conn',
+      title: '标题',
+      createdAt: '2026-01-01T00:00:00Z',
+      updatedAt: '2026-01-01T00:00:00Z',
+    };
+    useConversationStore.setState({
+      conversations: { c1: conv },
+      messages: { c1: [makeMessage({ content: 'hi' })] },
+      hasEarlierMessages: { c1: true },
+      activeConversationId: 'c1',
+    });
+    const clearPlansSpy = vi.spyOn(useTaskStore.getState(), 'clearPlansByConversation');
+    agentClearConversation.mockResolvedValue(1);
+
+    await useConversationStore.getState().clearConversation('c1');
+
+    expect(agentClearConversation).toHaveBeenCalledWith('c1');
+    expect(useConversationStore.getState().messages.c1).toEqual([]);
+    expect(useConversationStore.getState().hasEarlierMessages.c1).toBe(false);
+    expect(useConversationStore.getState().conversations.c1).toEqual(conv);
+    expect(clearPlansSpy).toHaveBeenCalledWith('c1');
+    clearPlansSpy.mockRestore();
   });
 
   it('getCurrentMessages returns active messages', () => {

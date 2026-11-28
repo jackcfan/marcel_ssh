@@ -399,6 +399,18 @@ export default function MobileAgentHost({
       });
   }, [activeConversationId, ids?.sessionId, showRollbackHint]);
 
+  // `/清空上下文`：与桌面 AgentPanel 同一套语义（保留会话条目/标题/草稿，无确认弹窗）。
+  const handleClear = () => {
+    if (!activeConversationId) return;
+    useConversationStore
+      .getState()
+      .clearConversation(activeConversationId)
+      .catch((err) => {
+        console.error("Failed to clear conversation:", err);
+        showRollbackHint(`清空失败：${getErrorMessage(err)}`);
+      });
+  };
+
   const forkOrigin = activeConversation?.forkedFromId
     ? conversations[activeConversation.forkedFromId]
     : undefined;
@@ -1048,6 +1060,7 @@ export default function MobileAgentHost({
                 selectedSkillIds={selectedSkillIds}
                 onCompact={handleCompact}
                 onFork={handleForkWhole}
+                onClear={handleClear}
                 onClose={() => setInputDraft("")}
               />
             )}

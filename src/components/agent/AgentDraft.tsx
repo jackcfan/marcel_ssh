@@ -15,7 +15,7 @@ type Props = Omit<TextareaHTMLAttributes<HTMLTextAreaElement>, 'value' | 'onChan
 };
 
 export const AgentTextarea = forwardRef<HTMLTextAreaElement, Props>(
-  function AgentTextarea({ draftKey, maxHeight, onTyping, ...props }, forwardedRef) {
+  function AgentTextarea({ draftKey, maxHeight, rows, onTyping, ...props }, forwardedRef) {
     const draft = useAgentDraftStore((s) => (s.drafts[draftKey] ?? EMPTY_DRAFT).text);
     const setDraft = useAgentDraftStore((s) => s.setText);
     const ref = useRef<HTMLTextAreaElement | null>(null);
@@ -54,9 +54,18 @@ export const AgentTextarea = forwardRef<HTMLTextAreaElement, Props>(
         `height:0;min-height:0;max-height:none;width:${node.offsetWidth}px`;
       mirror.value = node.value;
       // 空内容时 height:0 的 scrollHeight 也含一行；至少保证一行高
-      const next = `${Math.min(mirror.scrollHeight, maxHeight)}px`;
+      const contentHeight = mirror.scrollHeight;
+      // rows 作为最低可展示行数：内容不足时也撑到 N 行（缺省 1 行，保持旧行为）
+      const minRows = typeof rows === "number" && rows > 1 ? rows : 1;
+      let minHeight = contentHeight;
+      if (minRows > 1) {
+        mirror.value = Array.from({ length: minRows }, () => "x").join("\n");
+        minHeight = mirror.scrollHeight;
+        mirror.value = node.value;
+      }
+      const next = `${Math.min(Math.max(contentHeight, minHeight), maxHeight)}px`;
       if (node.style.height !== next) node.style.height = next;
-    }, [maxHeight]);
+    }, [maxHeight, rows]);
     useLayoutEffect(resize, [draft, resize]);
     useEffect(() => {
       const node = ref.current;
@@ -74,6 +83,7 @@ export const AgentTextarea = forwardRef<HTMLTextAreaElement, Props>(
 
     return <textarea
       {...props}
+      rows={rows}
       ref={(node) => {
         ref.current = node;
         if (typeof forwardedRef === 'function') forwardedRef(node);

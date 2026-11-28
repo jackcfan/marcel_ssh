@@ -34,6 +34,7 @@ type AgentComposerProps = {
   onPickSkill: (skill: Skill) => void;
   onCompact: () => void;
   onFork: () => void;
+  onClear: () => void;
   setInput: (text: string | ((prev: string) => string)) => void;
   registry: LlmRegistry;
   activeConversation: AgentConversation | null;
@@ -68,6 +69,7 @@ export function AgentComposer({
   onPickSkill,
   onCompact,
   onFork,
+  onClear,
   setInput,
   registry,
   activeConversation,
@@ -135,13 +137,14 @@ export function AgentComposer({
           selectedSkillIds={selectedSkillIds}
           onCompact={onCompact}
           onFork={onFork}
+          onClear={onClear}
           onClose={() => setInput("")}
         />
         {/* Input field — 顶部整行，操作工具条移至下方 */}
         <AgentTextarea
           draftKey={attachments.draftKey}
           ref={inputRef}
-          rows={1}
+          rows={3}
           maxHeight={96}
           onTyping={notifyInputTyping}
           onKeyDown={onKeyDown}

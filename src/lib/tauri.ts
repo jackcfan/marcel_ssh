@@ -683,6 +683,12 @@ export async function agentTruncateConversation(
   });
 }
 
+export async function agentClearConversation(
+  conversationId: string,
+): Promise<number> {
+  return invoke<number>("agent_clear_conversation", { conversationId });
+}
+
 export async function agentDeleteConversationsBySession(
   sessionId: string,
 ): Promise<void> {

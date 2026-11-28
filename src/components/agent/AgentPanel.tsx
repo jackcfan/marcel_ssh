@@ -355,6 +355,18 @@ export default function AgentPanel() {
       });
   }, [activeConversationId, activeSessionId, showNotice]);
 
+  // `/清空上下文`：清空当前会话全部消息（保留会话条目/标题/草稿），不可逆、无确认弹窗。
+  const handleClear = () => {
+    if (!activeConversationId) return;
+    useConversationStore
+      .getState()
+      .clearConversation(activeConversationId)
+      .catch((err) => {
+        console.error("Failed to clear conversation:", err);
+        showNotice(`清空失败：${getErrorMessage(err)}`, true);
+      });
+  };
+
   // 分叉会话的来路：来源仍在列表里才给「返回原会话」（来源被删后后端已置空，
   // 没加载进来时同样不给——指向一个打不开的会话比没有入口更糟）。
   const forkOrigin = activeConversation?.forkedFromId
@@ -550,6 +562,7 @@ export default function AgentPanel() {
           onPickSkill={handlePickSkill}
           onCompact={handleCompact}
           onFork={handleForkWhole}
+          onClear={handleClear}
           setInput={setInput}
           registry={registry}
           activeConversation={activeConversation}

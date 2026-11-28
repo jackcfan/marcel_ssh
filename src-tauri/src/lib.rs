@@ -1268,6 +1268,7 @@ pub fn run() {
             commands::agent_conversation::agent_read_message_image,
             commands::agent_conversation::agent_delete_message_image,
             commands::agent_conversation::agent_truncate_conversation,
+            commands::agent_conversation::agent_clear_conversation,
             commands::agent_conversation::agent_list_conversations_by_connection,
             commands::agent_conversation::agent_search_conversations,
             commands::agent_conversation::agent_delete_conversations_by_session,

@@ -1011,6 +1011,66 @@ pub async fn agent_truncate_conversation(
     })
 }
 
+/// 清空会话全部消息（保留会话条目、标题、模型/档位记忆与置顶），并清除 plan 与
+/// plan 快照。与 `agent_truncate_conversation` 的「撤回」不同：这是整段抹掉、不可逆。
+/// 只清**本会话**（不级联子 agent 对话），任务运行中/压缩中一律拒绝。
+#[tauri::command]
+pub async fn agent_clear_conversation(
+    state: State<'_, AppState>,
+    conversation_id: String,
+) -> Result<usize, AppError> {
+    // 先注册清空占位（与压缩 `agent_compact_conversation` 同机制）：`agent_start_task`
+    // 在入口查 `compactions.is_registered` 并据此拒绝并发启动，这样「查完任务 → 删消息」
+    // 之间不会有新任务插进来写回旧上下文。注册失败 = 已在压缩/清空，直接拒绝。
+    let Some(_clear_guard) = state.compactions.try_register(&conversation_id) else {
+        return Err(AppError::Agent(
+            "该会话正在压缩上下文，请等待完成或取消后再清空".to_string(),
+        ));
+    };
+    // 注册已完成、新任务已进不来，这里只查「已在跑」的任务本身（本会话，不级联子对话）。
+    let task_running = {
+        let tasks = state.agent_tasks.read();
+        tasks
+            .values()
+            .any(|t| t.conversation_id == conversation_id && t.status.is_running())
+    };
+    if task_running {
+        return Err(AppError::Agent("会话正在运行，请先停止任务再清空".to_string()));
+    }
+
+    let deleted = state
+        .conversation_db
+        .clear_conversation_messages(&conversation_id)
+        .map_err(|e| AppError::Agent(format!("Failed to clear conversation: {e}")))?;
+
+    // 清 plan（库内 plans + 内存 AppState.plans），再清全部 plan 快照（epoch 哨兵 = 全部）。
+    let mut task_ids_to_clear: std::collections::HashSet<String> = state
+        .conversation_db
+        .list_plan_task_ids(&conversation_id)
+        .unwrap_or_default()
+        .into_iter()
+        .collect();
+    {
+        let tasks = state.agent_tasks.read();
+        for (tid, task) in tasks.iter() {
+            if task.conversation_id == conversation_id {
+                task_ids_to_clear.insert(tid.clone());
+            }
+        }
+    }
+    clear_conversation_plans(&state, &conversation_id, &task_ids_to_clear);
+    let _ = state
+        .conversation_db
+        .delete_plan_snapshots_from(&conversation_id, "1970-01-01T00:00:00Z");
+
+    log::info!(
+        "Cleared conversation: {} (deleted={})",
+        conversation_id,
+        deleted
+    );
+    Ok(deleted)
+}
+
 fn clear_conversation_plans(
     state: &AppState,
     conversation_id: &str,
