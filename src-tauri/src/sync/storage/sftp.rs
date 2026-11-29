@@ -128,6 +128,13 @@ impl SavedConnectionConnector {
 impl SftpConnector for SavedConnectionConnector {
     async fn connect(&self, connection_id: &str) -> Result<String, AppError> {
         let config = self.build_config(connection_id).await?;
+        log::info!(
+            "[同步] 为跨设备数据同步建立无头 SSH 连接: {}@{}:{} (connection={})",
+            config.username,
+            config.host,
+            config.port,
+            connection_id
+        );
         self.ssh.connect_headless(config).await
     }
 }
