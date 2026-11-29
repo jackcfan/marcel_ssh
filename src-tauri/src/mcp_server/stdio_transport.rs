@@ -108,17 +108,10 @@ pub async fn run_stdio_server(server: &McpServer) -> Result<(), AppError> {
             continue;
         }
 
-        // 审计日志：**只记方法名，绝不记请求体**。
-        //
-        // 这里曾经打整条 `line`，于是 `create_connection` 的明文 password /
-        // passphrase 直接落进 stderr——而文档还推荐排查时开 `RUST_LOG=debug`，
-        // 等于教用户把密码写进日志。`agent_task` 的 task 正文同理。
-        // 「外部调用」这条审计线索靠方法名就够，参数里的凭据一律不入日志。
         let message: McpServerMessage = match serde_json::from_str(line) {
             Ok(msg) => msg,
             Err(e) => {
-                // 解析失败的原文同样可能含凭据（用户把 JSON 写坏了），
-                // 所以这里也只记错误位置，不记原文。
+                // 解析失败的原文可能含凭据（用户把 JSON 写坏了），只记错误位置。
                 log::warn!("[MCP Stdio] 收到无法解析的消息: {}", e);
                 let error_resp = McpResponse::error(
                     serde_json::Value::Null,
@@ -128,14 +121,6 @@ pub async fn run_stdio_server(server: &McpServer) -> Result<(), AppError> {
                 continue;
             }
         };
-
-        if server.config.log_external_calls {
-            let method = match &message {
-                McpServerMessage::Request(r) => r.method.clone(),
-                McpServerMessage::Notification(n) => n.method.clone(),
-            };
-            log::debug!("[MCP Stdio] 收到方法 {}（参数不入日志）", method);
-        }
 
         // 处理消息
         match message {

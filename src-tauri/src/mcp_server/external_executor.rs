@@ -296,6 +296,7 @@ impl ExternalExecutor {
             username: saved.username,
             auth_method,
             connection_id: Some(connection_id.to_string()),
+            keep_alive: saved.keep_alive,
             trust_new_host_key: false,
             // 临时连接不支持跳板机（外部调用没有配置跳板机的入口）
             jump: None,
@@ -479,6 +480,7 @@ impl ExternalExecutor {
                     target_address: None,
                     target_account: None,
                     tags: vec![],
+                    keep_alive: false,
                 });
             })
             .await;
@@ -836,6 +838,7 @@ mod tests {
             target_address: None,
             target_account: None,
             tags,
+            keep_alive: false,
         }
     }
 
@@ -1011,6 +1014,7 @@ mod tests {
                     target_address: None,
                     target_account: None,
                     tags: vec![],
+                    keep_alive: false,
                 });
             })
             .await;

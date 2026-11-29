@@ -1,6 +1,6 @@
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use futures::future::{BoxFuture, FutureExt, Shared};
 use parking_lot::Mutex;
@@ -8,9 +8,23 @@ use serde::Serialize;
 use tokio::sync::RwLock;
 
 use crate::error::AppError;
-use crate::mcp::client::{McpClient, McpClientLike};
+use crate::mcp::client::{redact_urls, McpClient, McpClientLike};
 use crate::mcp::protocol::McpToolInfo;
 use crate::mcp::store::{McpServerConfig, McpServerStore};
+
+fn describe_client_tool_call(
+    server: &str,
+    tool: &str,
+    outcome: Result<(), &str>,
+    elapsed_ms: u128,
+) -> String {
+    match outcome {
+        Ok(()) => format!("[MCP client] tools/call {server} / {tool} ok ({elapsed_ms}ms)"),
+        Err(err) => {
+            format!("[MCP client] tools/call {server} / {tool} failed: {err} ({elapsed_ms}ms)")
+        }
+    }
+}
 
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -119,13 +133,49 @@ impl McpManager {
         // 鉴权头在密钥链里（三期起不再明文躺在配置里）：一次发现只读一次。
         let headers = McpServerStore::effective_headers(server);
         if !self.initialized.read().await.contains(&server.id) {
-            self.client.initialize(&server.url, &headers).await?;
+            let started = Instant::now();
+            match self.client.initialize(&server.url, &headers).await {
+                Ok(()) => log::debug!(
+                    "[MCP client] initialize {} ok ({}ms)",
+                    server.name,
+                    started.elapsed().as_millis()
+                ),
+                Err(err) => {
+                    log::warn!(
+                        "[MCP client] initialize {} failed: {} ({}ms)",
+                        server.name,
+                        redact_urls(&err.to_string()),
+                        started.elapsed().as_millis()
+                    );
+                    return Err(err);
+                }
+            }
             let mut initialized = self.initialized.write().await;
             if self.epoch_of(&server.id) == epoch {
                 initialized.insert(server.id.clone());
             }
         }
-        self.client.list_tools(&server.url, &headers).await
+        let started = Instant::now();
+        match self.client.list_tools(&server.url, &headers).await {
+            Ok(tools) => {
+                log::debug!(
+                    "[MCP client] tools/list {} → {} tools ({}ms)",
+                    server.name,
+                    tools.len(),
+                    started.elapsed().as_millis()
+                );
+                Ok(tools)
+            }
+            Err(err) => {
+                log::warn!(
+                    "[MCP client] tools/list {} failed: {} ({}ms)",
+                    server.name,
+                    redact_urls(&err.to_string()),
+                    started.elapsed().as_millis()
+                );
+                Err(err)
+            }
+        }
     }
 
     /// 发起（或加入）一次后台发现。同一服务器、同一版本配置同时只跑一次：任务
@@ -210,13 +260,56 @@ impl McpManager {
         arguments: serde_json::Value,
     ) -> Result<String, AppError> {
         let headers = McpServerStore::effective_headers(server);
+        let started = Instant::now();
         if !self.initialized.read().await.contains(&server.id) {
-            self.client.initialize(&server.url, &headers).await?;
+            match self.client.initialize(&server.url, &headers).await {
+                Ok(()) => log::debug!(
+                    "[MCP client] initialize {} ok ({}ms)",
+                    server.name,
+                    started.elapsed().as_millis()
+                ),
+                Err(err) => {
+                    log::warn!(
+                        "[MCP client] initialize {} failed: {} ({}ms)",
+                        server.name,
+                        redact_urls(&err.to_string()),
+                        started.elapsed().as_millis()
+                    );
+                    return Err(err);
+                }
+            }
             self.initialized.write().await.insert(server.id.clone());
         }
-        self.client
+        match self
+            .client
             .call_tool(&server.url, &headers, tool_name, arguments)
             .await
+        {
+            Ok(output) => {
+                log::info!(
+                    "{}",
+                    describe_client_tool_call(
+                        &server.name,
+                        tool_name,
+                        Ok(()),
+                        started.elapsed().as_millis()
+                    )
+                );
+                Ok(output)
+            }
+            Err(err) => {
+                log::warn!(
+                    "{}",
+                    describe_client_tool_call(
+                        &server.name,
+                        tool_name,
+                        Err(&redact_urls(&err.to_string())),
+                        started.elapsed().as_millis()
+                    )
+                );
+                Err(err)
+            }
+        }
     }
 
     pub async fn clear_cache(&self, server_id: &str) {
@@ -254,6 +347,18 @@ impl McpManager {
 mod tests {
     use super::*;
     use crate::mcp::client::SpyClient;
+
+    #[test]
+    fn client_tool_call_log_line_marks_ok_and_failure() {
+        assert_eq!(
+            describe_client_tool_call("filesystem", "read_file", Ok(()), 24),
+            "[MCP client] tools/call filesystem / read_file ok (24ms)"
+        );
+        assert_eq!(
+            describe_client_tool_call("filesystem", "read_file", Err("boom"), 7),
+            "[MCP client] tools/call filesystem / read_file failed: boom (7ms)"
+        );
+    }
 
     fn make_server(id: &str) -> McpServerConfig {
         McpServerConfig {

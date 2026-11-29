@@ -181,3 +181,13 @@ describe("堡垒机连接", () => {
     expect(deps.onSessionEstablished).toHaveBeenCalledWith("bastion1", "session");
   });
 });
+
+describe("自动保活", () => {
+  it("把保存的自动保活开关带进运行时配置", async () => {
+    const { deps, flow } = setup();
+    await flow.doConnect({ ...conn, keepAlive: true });
+    expect(deps.connect).toHaveBeenCalledWith(
+      expect.objectContaining({ keepAlive: true }),
+    );
+  });
+});

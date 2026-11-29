@@ -65,11 +65,16 @@ impl McpClient {
             .map_err(|e| AppError::Config(format!("MCP HTTP 失败: {}", e)))?;
         let status = resp.status();
         let body: serde_json::Value = resp.json().await.map_err(|e| {
-            log::warn!("MCP 响应非 JSON [{}] (状态 {})", url, status);
+            log::warn!("MCP 响应非 JSON [{}] (状态 {})", redact_urls(url), status);
             AppError::Config(format!("MCP 响应解析失败: {}", e))
         })?;
         if !status.is_success() {
-            log::warn!("MCP HTTP {} [{}] ← body: {}", status.as_u16(), url, body);
+            log::warn!(
+                "MCP HTTP {} [{}] ← body: {}",
+                status.as_u16(),
+                redact_urls(url),
+                redact_urls(&body.to_string())
+            );
             return Err(AppError::Config(format!(
                 "MCP HTTP {}: {}",
                 status.as_u16(),
@@ -187,6 +192,28 @@ fn build_headers(headers: &HashMap<String, String>) -> reqwest::header::HeaderMa
     map
 }
 
+/// 把错误文案里的 http(s) URL 替换成占位符：reqwest 的错误 Display 会带完整 URL，
+/// 而 URL query 可能含 token，日志里不能出现。
+pub(crate) fn redact_urls(message: &str) -> String {
+    const MARKERS: [&str; 2] = ["http://", "https://"];
+    let mut out = String::with_capacity(message.len());
+    let mut rest = message;
+    loop {
+        let Some(pos) = MARKERS.iter().filter_map(|m| rest.find(m)).min() else {
+            break;
+        };
+        out.push_str(&rest[..pos]);
+        let url = &rest[pos..];
+        let end = url
+            .find(|c: char| c.is_whitespace() || matches!(c, ')' | '"' | '\'' | '<' | '>'))
+            .unwrap_or(url.len());
+        out.push_str("<redacted-url>");
+        rest = &url[end..];
+    }
+    out.push_str(rest);
+    out
+}
+
 #[cfg(test)]
 #[derive(Clone)]
 pub struct SpyClient {
@@ -289,5 +316,18 @@ mod tests {
         h.insert("X-Custom".into(), "invisible \0 char".into());
         let headers = build_headers(&h);
         assert!(headers.get("X-Custom").is_none());
+    }
+
+    #[test]
+    fn redacts_urls_from_error_messages() {
+        assert_eq!(
+            redact_urls("error sending request for url (https://mcp.example.com/rpc?token=secret)"),
+            "error sending request for url (<redacted-url>)"
+        );
+        assert_eq!(
+            redact_urls("first http://a.example second https://b.example/x"),
+            "first <redacted-url> second <redacted-url>"
+        );
+        assert_eq!(redact_urls("plain failure"), "plain failure");
     }
 }

@@ -1104,6 +1104,7 @@ mod tests {
             target_address: None,
             target_account: None,
             tags: vec![],
+            keep_alive: false,
         };
         let conns = vec![mk("a", "web"), mk("b", "db"), mk("c", "db")];
         let cur = from_connections(&conns, Some("a"));

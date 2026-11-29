@@ -38,6 +38,9 @@ pub struct ConnectionConfig {
     /// to look up the stored password for sudo auto-fill.
     #[serde(default)]
     pub connection_id: Option<String>,
+    /// 自动保活：连接登记后起一个 3 分钟心跳任务。缺省 = 关闭。
+    #[serde(default)]
+    pub keep_alive: bool,
     /// User has explicitly opted to trust a new (mismatching) host key. When
     /// true and the presented key differs from the stored one, the stored
     /// fingerprint is replaced rather than the connection being rejected.
@@ -69,6 +72,7 @@ impl fmt::Debug for ConnectionConfig {
             .field("username", &self.username)
             .field("auth_method", &self.auth_method)
             .field("connection_id", &self.connection_id)
+            .field("keep_alive", &self.keep_alive)
             .field("trust_new_host_key", &self.trust_new_host_key)
             .field("jump", &self.jump)
             .field("bastion_target", &self.bastion_target)
@@ -394,6 +398,15 @@ impl SshManager {
                 app,
                 &format!("ssh://status/{}", session_id),
                 SshStatus::Connected,
+            );
+        }
+
+        if config.keep_alive {
+            spawn_keep_alive(
+                session_id.clone(),
+                shared_handle.clone(),
+                self.connections.clone(),
+                generation,
             );
         }
 
@@ -1195,6 +1208,105 @@ fn spawn_sftp_reaper(conn: &Arc<SshConnection>, epoch: u64) {
     });
 }
 
+/// 「自动保活」的心跳间隔：用户按堡垒机约 3 分钟空闲断开设的节奏。
+const KEEP_ALIVE_INTERVAL: Duration = Duration::from_secs(180);
+
+/// 会话已断开（None）或已被重连换代（generation 不同）→ 心跳应停止。
+fn keep_alive_should_stop(current_generation: Option<u64>, generation: u64) -> bool {
+    current_generation != Some(generation)
+}
+
+#[derive(Debug, Clone, Copy)]
+enum KeepAliveTransport {
+    Exec,
+    ProtocolFallback,
+}
+
+fn keep_alive_tick_message(session_id: &str, transport: KeepAliveTransport) -> String {
+    let method = match transport {
+        KeepAliveTransport::Exec => "exec",
+        KeepAliveTransport::ProtocolFallback => "protocol",
+    };
+    format!("自动保活成功：会话 {session_id}，方式={method}")
+}
+
+/// 为开启「自动保活」的会话起后台心跳。
+///
+/// 每 [`KEEP_ALIVE_INTERVAL`] 在**独立的 exec 通道**执行一条无副作用命令，制造真实的
+/// 命令往返——配置里固定的 30 秒协议层 keepalive 对按「无命令活动」踢人的堡垒机不生效。
+/// **不碰用户的交互式频道**：绝不向终端注入输入，也不向终端发任何输出事件。
+/// 会话断开或重连换代（generation 变化）后自行退出。
+fn spawn_keep_alive(
+    session_id: String,
+    handle: Arc<TokioMutex<client::Handle<Client>>>,
+    connections: Arc<RwLock<HashMap<String, Arc<SshConnection>>>>,
+    generation: u64,
+) {
+    tokio::spawn(async move {
+        let mut ticker = tokio::time::interval(KEEP_ALIVE_INTERVAL);
+        ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        log::info!(
+            "自动保活已启用：会话 {}，间隔 {}s",
+            session_id,
+            KEEP_ALIVE_INTERVAL.as_secs()
+        );
+        // interval 的第一次 tick 立即返回：先吃掉它，等满一个周期再发第一条心跳。
+        ticker.tick().await;
+        loop {
+            ticker.tick().await;
+            let current = {
+                let guard = connections.read().await;
+                guard.get(&session_id).map(|conn| conn.generation)
+            };
+            if keep_alive_should_stop(current, generation) {
+                log::info!("自动保活停止：会话 {}（会话已断开或已换代）", session_id);
+                break;
+            }
+
+            let sent = {
+                let guard = handle.lock().await;
+                match guard.channel_open_session().await {
+                    Ok(channel) => {
+                        let sent = channel.exec(false, b"echo".to_vec()).await;
+                        let _ = channel.eof().await;
+                        let _ = channel.close().await;
+                        sent
+                    }
+                    Err(err) => Err(err),
+                }
+            };
+
+            match sent {
+                Ok(()) => log::debug!(
+                    "{}",
+                    keep_alive_tick_message(&session_id, KeepAliveTransport::Exec)
+                ),
+                Err(err) => {
+                    // 服务器可能限制 / 拒绝 exec 通道：退回协议层 keepalive，至少还是一次往返。
+                    log::debug!(
+                        "自动保活 exec 通道失败（{err}），会话 {} 本 tick 改用协议层",
+                        session_id
+                    );
+                    let guard = handle.lock().await;
+                    match guard.send_keepalive(true).await {
+                        Ok(()) => log::debug!(
+                            "{}",
+                            keep_alive_tick_message(
+                                &session_id,
+                                KeepAliveTransport::ProtocolFallback
+                            )
+                        ),
+                        Err(err) => {
+                            log::warn!("自动保活失败，停止心跳：会话 {}，{err}", session_id);
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+    });
+}
+
 impl Default for SshManager {
     fn default() -> Self {
         Self::new()
@@ -1296,6 +1408,30 @@ mod rsa_hash_tests {
     fn 服务器只接受_sha1_时不重复() {
         let l = rsa_hash_candidates(Some(None));
         assert_eq!(l, vec![None, Some(HashAlg::Sha512), Some(HashAlg::Sha256)]);
+    }
+}
+
+#[cfg(test)]
+mod keep_alive_tests {
+    use super::{keep_alive_should_stop, keep_alive_tick_message, KeepAliveTransport};
+
+    #[test]
+    fn keep_alive_stops_on_disconnect_or_new_generation() {
+        assert!(keep_alive_should_stop(None, 1));
+        assert!(keep_alive_should_stop(Some(2), 1));
+        assert!(!keep_alive_should_stop(Some(1), 1));
+    }
+
+    #[test]
+    fn keep_alive_tick_message_names_the_transport() {
+        assert_eq!(
+            keep_alive_tick_message("sess-1", KeepAliveTransport::Exec),
+            "自动保活成功：会话 sess-1，方式=exec"
+        );
+        assert_eq!(
+            keep_alive_tick_message("sess-1", KeepAliveTransport::ProtocolFallback),
+            "自动保活成功：会话 sess-1，方式=protocol"
+        );
     }
 }
 

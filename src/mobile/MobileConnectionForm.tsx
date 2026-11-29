@@ -84,6 +84,7 @@ export default function MobileConnectionForm({
   const [secretDirty, setSecretDirty] = useState(false);
   const [group, setGroup] = useState('');
   const [tags, setTags] = useState<string[]>([]);
+  const [keepAlive, setKeepAlive] = useState(false);
   /** Optional main credential (password or key passphrase) saved to keychain. */
   const [secret, setSecret] = useState('');
   /**
@@ -140,6 +141,7 @@ export default function MobileConnectionForm({
     setKeyId(connection?.keyId ?? '');
     setGroup(connection?.group ?? '');
     setTags(connection?.tags ?? []);
+    setKeepAlive(connection?.keepAlive ?? false);
     setSecret('');
     setHasSecret(false);
     setSecretDirty(false);
@@ -271,6 +273,7 @@ export default function MobileConnectionForm({
       bastionPort: bastionPortInput,
       targetAddress,
       targetAccount,
+      keepAlive,
     });
 
   const validate = (): boolean => {
@@ -819,6 +822,31 @@ export default function MobileConnectionForm({
             className={inputClass}
           />
         </Field>
+
+        <div className="flex items-center justify-between gap-3 rounded-xl border border-edge-subtle bg-surface/40 px-3 py-3">
+          <div className="min-w-0">
+            <p className="text-body font-medium text-fg-secondary">自动保活</p>
+            <p className="mt-0.5 text-caption leading-relaxed text-fg-tertiary">
+              每 3 分钟在后台发送一次保活请求，避免堡垒机或服务器因空闲断开连接。
+            </p>
+          </div>
+          <button
+            type="button"
+            role="switch"
+            aria-checked={keepAlive}
+            aria-label="自动保活"
+            onClick={() => setKeepAlive((v) => !v)}
+            className={`relative inline-flex h-5 w-9 flex-shrink-0 items-center rounded-full transition-colors ${
+              keepAlive ? 'bg-indigo-600' : 'bg-zinc-700'
+            }`}
+          >
+            <span
+              className={`inline-block h-3.5 w-3.5 transform rounded-full bg-white transition-transform ${
+                keepAlive ? 'translate-x-[18px]' : 'translate-x-0.5'
+              }`}
+            />
+          </button>
+        </div>
 
         {connectionType !== 'bastion' && (
           <>

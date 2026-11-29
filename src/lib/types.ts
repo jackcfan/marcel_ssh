@@ -209,6 +209,8 @@ export interface ConnectionConfig {
   authMethod: AuthMethod;
   /** Saved connection ID, used by Agent tools for password lookup (sudo auto-fill). */
   connectionId?: string;
+  /** 自动保活：每条由此配置建立的会话都会起一个 3 分钟心跳。缺省 = 关闭。 */
+  keepAlive?: boolean;
   /**
    * User has explicitly opted to trust a new (mismatching) host key. Only set
    * after the user confirms the HostKeyMismatch modal. Drives the backend to
@@ -271,6 +273,8 @@ export interface SavedConnection {
   targetAccount?: string;
   /** 多个标签（列表悬停提示 + 搜索匹配用）。旧数据没有这个字段。 */
   tags?: string[];
+  /** 自动保活：开启后后台每 3 分钟对每个在线会话发一次请求。旧数据没有 = 关闭。 */
+  keepAlive?: boolean;
 }
 
 /**

@@ -197,6 +197,7 @@ mod tests {
             target_address: None,
             target_account: None,
             tags: vec![],
+            keep_alive: false,
         }
     }
 

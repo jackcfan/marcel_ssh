@@ -11,6 +11,7 @@
 // 它们本来就是「启动子进程」的模型。HTTP 用于需要常驻服务、多方接入的场景，
 // 但**多出一道认证边界**，见 `http_transport.rs` 顶部的安全说明。
 
+use std::io::IsTerminal;
 use std::path::PathBuf;
 use std::sync::Arc;
 
@@ -36,15 +37,13 @@ pub fn use_http_transport() -> bool {
 
 /// 运行 MCP Server（阻塞直到 stdin EOF）
 ///
-/// **stdout 是协议通道**：这里（以及所有被调用到的代码）只允许往 stderr 写
-/// 人看的日志，往 stdout 写一个字节都会破坏 JSON-RPC 流。`env_logger` 默认
-/// 就是写 stderr，`eprintln!` 同理——不要在这一路径上换成 `println!`。
+/// **stdout 是协议通道**：这里（以及所有被调用到的代码）只允许往 stderr 或
+/// 文件写人看的日志，往 stdout 写一个字节都会破坏 JSON-RPC 流。日志走 stderr
+/// 与 exe 同级 `log/` 按天文件，`eprintln!` 同理——不要换成 `println!`。
 pub async fn run_mcp_server() -> Result<(), Box<dyn std::error::Error>> {
-    // GUI 模式在 `marcel_ssh::run()` 里初始化日志；无头模式不走那条路，
-    // 得自己初始化，否则排查问题时一片空白。
-    // `default_filter_or("info")` 与 GUI 保持一致，`RUST_LOG` 可覆盖。
-    let _ = env_logger::Builder::from_env(env_logger::Env::default().default_filter_or("info"))
-        .try_init();
+    // GUI 模式由 `logging::tauri_plugin()` 初始化；无头模式不走 Tauri，
+    // 用同一套 stderr + 按天文件配置。
+    crate::logging::init_headless();
 
     eprintln!("[Marcel SSH] Starting MCP Server mode...");
 
@@ -204,10 +203,18 @@ async fn run_http(server: &McpServer) -> Result<(), Box<dyn std::error::Error>> 
 
     if generated {
         eprintln!();
-        eprintln!("[Marcel SSH] 已自动生成访问令牌（客户端需在 Authorization 头里带它）：");
-        eprintln!();
-        eprintln!("    {}", token);
-        eprintln!();
+        // 令牌等同密码，只在真正的交互终端里打印明文；stderr 被重定向到文件/管道时
+        // 打印它只会把令牌写进日志，对用户没有任何帮助，改成提示改用 --mcp-token。
+        if std::io::stderr().is_terminal() {
+            eprintln!("[Marcel SSH] 已自动生成访问令牌（客户端需在 Authorization 头里带它）：");
+            eprintln!();
+            eprintln!("    {}", token);
+            eprintln!();
+        } else {
+            eprintln!("[Marcel SSH] 已自动生成访问令牌，但 stderr 非交互终端，不打印明文。");
+            eprintln!("[Marcel SSH] 请改用 --mcp-token 指定固定令牌，或在交互终端里运行查看。");
+            eprintln!();
+        }
         eprintln!("[Marcel SSH] 本次启动有效，重启会换新令牌。要固定下来请用 --mcp-token。");
         eprintln!();
     }

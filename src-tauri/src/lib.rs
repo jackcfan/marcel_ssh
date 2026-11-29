@@ -37,6 +37,8 @@ pub mod util;
 // 无感更新器：桌面 Windows 走 NSIS「退出即静默安装」，Android 走 APK
 // 「后台下载 + 一键拉起系统安装器」，其他桌面平台只检查提示。
 pub mod updater;
+// 文件日志：exe 同级 log/ 按天落盘 + 31 天严格清理，GUI 与 MCP 共用。
+pub(crate) mod logging;
 
 use std::collections::HashMap;
 use std::path::PathBuf;
@@ -921,8 +923,6 @@ macro_rules! plugin_guarded_handler {
 /// keeps calling `run()` directly.
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
-    env_logger::Builder::from_env(env_logger::Env::default().default_filter_or("info")).init();
-
     let builder = tauri::Builder::default();
 
     // 单实例：配置目录（会话库、设置、known_hosts、插件注册表）与无感更新的
@@ -944,6 +944,7 @@ pub fn run() {
     }));
 
     builder
+        .plugin(crate::logging::tauri_plugin())
         .plugin(tauri_plugin_shell::init())
         .plugin(tauri_plugin_opener::init())
         .plugin(tauri_plugin_notification::init())

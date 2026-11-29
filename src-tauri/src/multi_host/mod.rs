@@ -294,6 +294,7 @@ async fn spawn_connection(
         username: crate::config::env_vars::resolve(&saved.username, &settings)?,
         auth_method,
         connection_id: Some(saved.id.clone()),
+        keep_alive: saved.keep_alive,
         trust_new_host_key: false,
         jump,
         bastion_target: None,

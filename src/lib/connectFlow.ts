@@ -171,6 +171,7 @@ export function createConnectFlow(deps: ConnectFlowDeps) {
       username: conn.username,
       authMethod,
       connectionId: conn.id,
+      keepAlive: conn.keepAlive,
       trustNewHostKey: trust,
     };
     beforeAttempt(conn.id, { clearLocalError: true });
@@ -497,6 +498,7 @@ export function createConnectFlow(deps: ConnectFlowDeps) {
             keyPath: connection.keyPath,
           },
           connectionId: connection.id,
+          keepAlive: connection.keepAlive,
         };
         const sessionId = await connect(config);
         onSessionEstablished(connection.id, sessionId);

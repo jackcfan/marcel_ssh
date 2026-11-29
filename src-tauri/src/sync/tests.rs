@@ -598,6 +598,7 @@ fn conn(id: &str, name: &str, host: &str, user: &str) -> SavedConnection {
         target_address: None,
         target_account: None,
         tags: vec![],
+        keep_alive: false,
     }
 }
 

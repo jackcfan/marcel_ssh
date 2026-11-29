@@ -36,6 +36,7 @@ const validValues = {
   targetAddress: '',
   targetAccount: '',
   tags: [],
+  keepAlive: false,
 };
 
 describe('validateConnectionForm', () => {
@@ -344,6 +345,24 @@ describe('buildSavedConnection', () => {
       tags: [' 生产 ', '', '堡垒机'],
     });
     expect(saved.tags).toEqual(['生产', '堡垒机']);
+  });
+
+  it('自动保活默认关闭，开启后落盘为 true', () => {
+    expect(buildSavedConnection({ ...validValues }).keepAlive).toBeUndefined();
+    expect(
+      buildSavedConnection({ ...validValues, keepAlive: true }).keepAlive,
+    ).toBe(true);
+  });
+
+  it('堡垒机分支同样落盘自动保活', () => {
+    const saved = buildSavedConnection({
+      ...validValues,
+      connectionType: 'bastion',
+      bastionHost: '10.11.0.3',
+      bastionUsername: 'gang.wu',
+      keepAlive: true,
+    });
+    expect(saved.keepAlive).toBe(true);
   });
 });
 

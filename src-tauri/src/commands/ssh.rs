@@ -209,6 +209,7 @@ pub(crate) fn build_bastion_connection_config(
         username,
         auth_method: AuthMethod::PasswordWithOtp { password, otp },
         connection_id: Some(connection_id.to_string()),
+        keep_alive: saved.keep_alive,
         trust_new_host_key,
         jump: None,
         bastion_target,
@@ -613,6 +614,7 @@ pub(crate) fn build_saved_connection_config(
         username: env_vars::resolve(&saved.username, settings)?,
         auth_method,
         connection_id: Some(connection_id.to_string()),
+        keep_alive: saved.keep_alive,
         trust_new_host_key,
         jump,
         bastion_target: None,
@@ -708,6 +710,7 @@ mod tests {
             target_address: None,
             target_account: None,
             tags: vec![],
+            keep_alive: false,
         }
     }
 

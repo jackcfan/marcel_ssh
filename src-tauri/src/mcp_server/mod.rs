@@ -74,6 +74,18 @@ pub struct McpServer {
     settings: Option<JsonStore<AppSettings>>,
 }
 
+/// 工具调用审计日志的固定格式：只含工具名、结果与耗时，不含参数/结果正文。
+fn describe_tool_call(name: &str, outcome: Result<(), i32>, elapsed_ms: u128) -> String {
+    match outcome {
+        Ok(()) => format!("[MCP] tools/call {name} ok ({elapsed_ms}ms)"),
+        Err(code) => {
+            // 只记错误码：message 可能夹带工具输出（例如命令超时的部分 stdout），
+            // 完整错误仍原样返回给调用方。
+            format!("[MCP] tools/call {name} failed code={code} ({elapsed_ms}ms)")
+        }
+    }
+}
+
 impl McpServer {
     pub fn new(
         config: McpServerConfig,
@@ -198,9 +210,26 @@ impl McpServer {
     ) -> protocol::McpResponse {
         use protocol::{McpError, McpResponse};
 
+        // 审计日志：**只记方法名、工具名、结果与耗时，绝不记请求体/参数**。
+        //
+        // 参数里有 `create_connection` 的明文 password / passphrase、
+        // `ssh_execute` 的命令正文、`agent_task` 的任务正文；文档建议排查时开
+        // `RUST_LOG=debug`，记参数等于教用户把凭据写进日志。stdio / HTTP 都收敛到这里，
+        // 两种 transport 的审计口径因此一致。
+        let log_calls = self.config.log_external_calls;
+
         match req.method.as_str() {
             "initialize" => {
-                log::info!("[MCP] 客户端初始化: {:?}", req.params);
+                if log_calls {
+                    let client = req
+                        .params
+                        .as_ref()
+                        .and_then(|p| p.get("clientInfo"))
+                        .and_then(|c| c.get("name"))
+                        .and_then(|n| n.as_str())
+                        .unwrap_or("unknown");
+                    log::debug!("[MCP] initialize（客户端 {client}）");
+                }
                 let result = serde_json::json!({
                     "protocolVersion": self.protocol_version(),
                     "capabilities": self.capabilities(),
@@ -209,19 +238,28 @@ impl McpServer {
                 McpResponse::success(req.id, result)
             }
 
-            "tools/list" => McpResponse::success(
-                req.id,
-                serde_json::json!({ "tools": registry.list_tools() }),
-            ),
+            "tools/list" => {
+                let tools = registry.list_tools();
+                if log_calls {
+                    log::debug!("[MCP] tools/list → {} tools", tools.len());
+                }
+                McpResponse::success(req.id, serde_json::json!({ "tools": tools }))
+            }
 
             "tools/call" => {
                 let Some(params) = req.params else {
+                    if log_calls {
+                        log::warn!("[MCP] tools/call 参数不合法 (code=-32602)");
+                    }
                     return McpResponse::error(
                         req.id,
                         McpError::invalid_params("Missing params for tools/call"),
                     );
                 };
                 let Some(name) = params.get("name").and_then(|v| v.as_str()) else {
+                    if log_calls {
+                        log::warn!("[MCP] tools/call 参数不合法 (code=-32602)");
+                    }
                     return McpResponse::error(
                         req.id,
                         McpError::invalid_params("Missing 'name' in params"),
@@ -232,22 +270,46 @@ impl McpServer {
                     .cloned()
                     .unwrap_or(serde_json::json!({}));
 
+                let started = std::time::Instant::now();
                 match registry.call_tool(name, arguments).await {
                     Ok(result) => {
+                        if log_calls {
+                            log::info!(
+                                "{}",
+                                describe_tool_call(name, Ok(()), started.elapsed().as_millis())
+                            );
+                        }
                         McpResponse::success(req.id, serde_json::to_value(&result).unwrap())
                     }
-                    Err(err) => McpResponse::error(req.id, err),
+                    Err(err) => {
+                        if log_calls {
+                            log::info!(
+                                "{}",
+                                describe_tool_call(
+                                    name,
+                                    Err(err.code),
+                                    started.elapsed().as_millis()
+                                )
+                            );
+                        }
+                        McpResponse::error(req.id, err)
+                    }
                 }
             }
 
-            _ => McpResponse::error(req.id, McpError::method_not_found(&req.method)),
+            _ => {
+                if log_calls {
+                    log::warn!("[MCP] 未知方法 {}", req.method);
+                }
+                McpResponse::error(req.id, McpError::method_not_found(&req.method))
+            }
         }
     }
 
     /// 处理一条通知（notification：无 id，不需要响应）。
     pub fn handle_notification(&self, notif: &protocol::McpNotification) {
         match notif.method.as_str() {
-            "notifications/initialized" => log::info!("[MCP] 客户端已确认初始化"),
+            "notifications/initialized" => log::debug!("[MCP] 客户端已确认初始化"),
             other => log::debug!("[MCP] 未知通知: {}", other),
         }
     }
@@ -256,6 +318,18 @@ impl McpServer {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn tool_call_log_line_marks_ok_and_failure() {
+        assert_eq!(
+            describe_tool_call("list_connections", Ok(()), 12),
+            "[MCP] tools/call list_connections ok (12ms)"
+        );
+        assert_eq!(
+            describe_tool_call("ssh_execute", Err(-32602), 3),
+            "[MCP] tools/call ssh_execute failed code=-32602 (3ms)"
+        );
+    }
 
     #[test]
     fn default_config() {

@@ -367,6 +367,8 @@ async fn handle_mcp(State(state): State<HttpState>, headers: HeaderMap, body: St
     let message: McpServerMessage = match serde_json::from_str(&body) {
         Ok(m) => m,
         Err(e) => {
+            // 原始 body 可能含凭据，只记错误位置。
+            log::warn!("[MCP HTTP] 收到无法解析的消息: {e}");
             let resp = McpResponse::error(
                 serde_json::Value::Null,
                 McpError::parse_error(format!("Invalid JSON: {}", e)),

@@ -125,6 +125,8 @@ export interface ConnectionFormDraft {
   targetAccount: string;
   /** 标签（去空白去空串后落盘）。 */
   tags: string[];
+  /** 自动保活：开启后后端起 3 分钟心跳。 */
+  keepAlive: boolean;
 }
 
 /**
@@ -159,6 +161,7 @@ export function buildSavedConnection(draft: ConnectionFormDraft): SavedConnectio
       targetAddress: targetAddress || undefined,
       targetAccount: targetAccount || undefined,
       tags: draft.tags.map((t) => t.trim()).filter(Boolean),
+      keepAlive: draft.keepAlive || undefined,
     };
   }
   const host = draft.host.trim();
@@ -194,6 +197,7 @@ export function buildSavedConnection(draft: ConnectionFormDraft): SavedConnectio
         ? draft.jumpKeyId || undefined
         : undefined,
     tags: draft.tags.map((t) => t.trim()).filter(Boolean),
+    keepAlive: draft.keepAlive || undefined,
   };
 }
 

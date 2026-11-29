@@ -341,3 +341,31 @@ describe('凭证写入失败要说出来', () => {
     expect(document.body.textContent).not.toContain('上次没能保存');
   });
 });
+
+describe('自动保活开关', () => {
+  it('默认关闭；开启后保存为 true', async () => {
+    await render();
+    const toggle = container.querySelector(
+      '[role="switch"][aria-label="自动保活"]',
+    ) as HTMLButtonElement;
+    expect(toggle).toBeTruthy();
+    expect(toggle.getAttribute('aria-checked')).toBe('false');
+
+    await act(async () => toggle.click());
+    await act(async () => buttonByText('保存').click());
+
+    expect(onSave).toHaveBeenCalledTimes(1);
+    expect(onSave.mock.calls[0][0].keepAlive).toBe(true);
+  });
+
+  it('编辑已开启保活的连接时开关为开，保存保留', async () => {
+    await render({ ...PRIVATE_KEY_CONN, keepAlive: true });
+    const toggle = container.querySelector(
+      '[role="switch"][aria-label="自动保活"]',
+    ) as HTMLButtonElement;
+    expect(toggle.getAttribute('aria-checked')).toBe('true');
+
+    await act(async () => buttonByText('保存').click());
+    expect(onSave.mock.calls[0][0].keepAlive).toBe(true);
+  });
+});

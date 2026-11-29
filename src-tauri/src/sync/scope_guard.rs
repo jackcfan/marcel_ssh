@@ -162,6 +162,7 @@ fn connections_sample() -> Value {
         target_address: None,
         target_account: None,
         tags: vec![],
+        keep_alive: false,
     });
     serde_json::to_value(&store).expect("连接可序列化")
 }

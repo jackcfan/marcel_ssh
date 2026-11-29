@@ -191,7 +191,7 @@ impl OpenAiProvider {
                     }
                     Err(e) => {
                         consecutive_parse_errors += 1;
-                        log::warn!("无法解析 SSE 数据: {} | 原文: {}", e, payload);
+                        log::warn!("无法解析 SSE 数据: {}", e);
                         if consecutive_parse_errors >= 3 {
                             let msg = format!(
                                 "LLM 流式响应连续解析失败 ({} 次): 最近错误: {}",

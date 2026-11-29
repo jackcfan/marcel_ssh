@@ -680,6 +680,7 @@ fn run_job() {
                     target_address: None,
                     target_account: None,
                     tags: vec![],
+                    keep_alive: false,
                 });
                 Ok(())
             })
@@ -701,6 +702,7 @@ fn run_job() {
                         password: job.ssh.password.clone(),
                     },
                     connection_id: Some(EVAL_CONNECTION_ID.into()),
+                    keep_alive: false,
                     trust_new_host_key: false,
                     jump: None,
                     bastion_target: None,

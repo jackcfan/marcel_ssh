@@ -19,6 +19,7 @@ import Button from '@/components/ui/Button';
 import Input from '@/components/ui/Input';
 import Modal from '@/components/ui/Modal';
 import Select from '@/components/ui/Select';
+import Toggle from '@/components/ui/Toggle';
 import PasswordPrompt from './PasswordPrompt';
 import KeyManager from './KeyManager';
 import TagInput from './TagInput';
@@ -75,6 +76,7 @@ export default function ConnectionForm({
   );
   const [group, setGroup] = useState(connection?.group ?? '');
   const [tags, setTags] = useState<string[]>(connection?.tags ?? []);
+  const [keepAlive, setKeepAlive] = useState(connection?.keepAlive ?? false);
   const [errors, setErrors] = useState<Record<string, string>>({});
   const [passwordPromptOpen, setPasswordPromptOpen] = useState(false);
   /** 「重设密码」浮层上一次保存失败的原因（浮层留在原地让用户重试）。 */
@@ -207,6 +209,7 @@ export default function ConnectionForm({
       bastionPort: bastionPortInput,
       targetAddress,
       targetAccount,
+      keepAlive,
     });
 
   const validate = (): boolean => {
@@ -728,6 +731,16 @@ export default function ConnectionForm({
       />
 
       <TagInput value={tags} onChange={setTags} />
+
+      <div className="flex items-center justify-between gap-3 rounded-xl border border-field-edge px-3 py-2.5">
+        <div className="min-w-0">
+          <p className="text-body font-medium text-fg">自动保活</p>
+          <p className="mt-0.5 text-meta text-fg-tertiary">
+            每 3 分钟在后台发送一次保活请求，避免堡垒机或服务器因空闲断开连接。
+          </p>
+        </div>
+        <Toggle checked={keepAlive} onChange={setKeepAlive} ariaLabel="自动保活" />
+      </div>
 
       {connectionType !== 'bastion' && (
         <>

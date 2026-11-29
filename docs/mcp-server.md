@@ -33,7 +33,8 @@ marcel-ssh --mcp-server
 ```
 
 进程进入无头模式：**不启动 GUI**，从 stdin 读 JSON-RPC、往 stdout 写结果，
-日志走 stderr。
+日志走 stderr，并同时写入 exe 同级 `log/marcel-ssh_YYYY-MM-DD.log`
+（保留最近 31 天，过期文件自动删除）。
 
 可选参数：
 

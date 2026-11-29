@@ -106,6 +106,9 @@ pub struct SavedConnection {
     /// 多个标签（列表悬停提示 + 搜索匹配用）。旧数据没有这个字段。
     #[serde(default)]
     pub tags: Vec<String>,
+    /// 自动保活：开启后后台每 3 分钟对每个在线会话发一次请求。旧数据没有 = 关闭。
+    #[serde(default)]
+    pub keep_alive: bool,
 }
 
 /// Store for managing saved SSH connections.
@@ -245,6 +248,7 @@ mod tests {
             target_address: None,
             target_account: None,
             tags: vec![],
+            keep_alive: false,
         }
     }
 
@@ -428,5 +432,20 @@ mod tests {
         )
         .unwrap();
         assert!(matches!(c.port, PortSpec::Number(22)));
+    }
+
+    #[test]
+    fn keep_alive_defaults_to_false_for_old_data() {
+        let json =
+            r#"{"id":"c","name":"n","host":"h","port":22,"username":"u","authMethod":"Password"}"#;
+        let parsed: SavedConnection = serde_json::from_str(json).unwrap();
+        assert!(!parsed.keep_alive);
+    }
+
+    #[test]
+    fn keep_alive_round_trips_true() {
+        let json = r#"{"id":"c","name":"n","host":"h","port":22,"username":"u","authMethod":"Password","keepAlive":true}"#;
+        let parsed: SavedConnection = serde_json::from_str(json).unwrap();
+        assert!(parsed.keep_alive);
     }
 }
