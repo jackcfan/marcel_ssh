@@ -326,4 +326,18 @@ describe('审批面板的信息块（移动端）', () => {
     act(() => byLabel('跳转查看').click());
     expect(navigate).toHaveBeenCalledTimes(2);
   });
+
+  it('多条命令逐条编号展示', () => {
+    render(true, {
+      ...TOOL_CALL,
+      arguments: { command: 'echo a; echo b' },
+      commandSegments: ['echo a', 'echo b'],
+    });
+    const lines = Array.from(document.body.querySelectorAll('ol > li'));
+    expect(lines).toHaveLength(2);
+    expect(lines[0].textContent).toContain('1.');
+    expect(lines[0].textContent).toContain('echo a');
+    expect(lines[1].textContent).toContain('2.');
+    expect(lines[1].textContent).toContain('echo b');
+  });
 });

@@ -920,7 +920,7 @@ pub struct AppSettings {
     #[serde(default)]
     pub agent_mode_settings: AgentModeSettings,
     /// MCP server 对外部 agent 命令采用的权限模式（复用「安全与审批」的 Agent / Plan / Auto 判定）。
-    /// 默认 `agent`（最严）：危险命令一律拒绝，需要审批的命令在无头 MCP 下被拦截。
+    /// 默认 `agent`（最严）：危险命令一律拒绝，需要审批的命令在无头 MCP 下弹窗审批，无法弹窗时被拦截。
     #[serde(default)]
     pub mcp_permission_mode: McpPermissionMode,
     #[serde(default)]
@@ -1473,7 +1473,7 @@ mod tests {
         );
     }
 
-    /// 默认是最严的 Agent：危险命令一律拒绝、需要审批的命令在无头 MCP 下被拦截。
+    /// 默认是最严的 Agent：危险命令一律拒绝、需要审批的命令在无头 MCP 下弹窗审批，无法弹窗时被拦截。
     #[test]
     fn mcp_permission_mode_defaults_to_agent() {
         assert_eq!(McpPermissionMode::default(), McpPermissionMode::Agent);

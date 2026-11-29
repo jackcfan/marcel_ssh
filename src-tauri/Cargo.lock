@@ -3519,6 +3519,7 @@ dependencies = [
  "sha1 0.10.6",
  "sha2 0.10.9",
  "shell-words",
+ "tao",
  "tauri",
  "tauri-build",
  "tauri-plugin-clipboard-manager",
@@ -3537,7 +3538,8 @@ dependencies = [
  "tree-sitter-bash",
  "url",
  "uuid",
- "windows 0.62.2",
+ "windows-sys 0.52.0",
+ "wry",
  "zeroize",
  "zip",
 ]

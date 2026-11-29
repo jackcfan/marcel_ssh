@@ -36,6 +36,8 @@ mod ledger;
 /// 本机执行的传输层（与远端同构，见 `local_transport.rs` 模块注释）。
 mod local_transport;
 mod manager;
+/// 审批弹窗用：把多命令执行切成逐条语句（tree-sitter 解析，见模块注释）。
+pub(crate) mod segments;
 pub(crate) mod sudo;
 mod sudo_script;
 mod ticket;

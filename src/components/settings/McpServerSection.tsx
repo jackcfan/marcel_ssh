@@ -134,7 +134,7 @@ export function McpServerSection() {
         <SettingItem fullWidth
           id="mcp-external-agent-permission"
           label="命令权限沿用"
-          description="外部 Agent 的命令与文件操作，按这里选的模式走「安全与审批」的规则。MCP 无人值守：危险命令一律拒绝，需要审批的操作会被直接拦截、不弹窗。"
+          description="外部 Agent 的命令与文件操作，按这里选的模式走「安全与审批」的规则。危险命令一律拒绝；需要审批的操作会弹出审批窗口，弹不出来时直接拦截。"
           sectionId="settings-mcp-server"
           keywords={[
             '安全', '权限', '审批', '风险', 'trust', 'security',
@@ -156,8 +156,8 @@ export function McpServerSection() {
             <div className="flex items-start gap-2 rounded-lg border border-amber-500/20 bg-amber-500/5 p-3">
               <ShieldAlert className="w-4 h-4 text-amber-400 flex-shrink-0 mt-1" />
               <p className="text-meta leading-5 text-amber-200/90">
-                需要你审批的操作在 MCP 下没有弹窗，会被<span className="font-medium">直接拦截</span>
-                ，灾难性命令一律拒绝。所以
+                需要你审批的操作会弹出审批窗口（与界面内审批同款），弹不出来时会被<span className="font-medium">直接拦截</span>
+                ；灾难性命令一律拒绝。所以
                 <span className="font-medium">只接你信任的 Agent</span>
                 ，并且不要把它暴露给不可信的人。
               </p>

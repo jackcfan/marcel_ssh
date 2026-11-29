@@ -11,7 +11,7 @@
 pub mod agent_task;
 pub mod approval_gate;
 #[cfg(windows)]
-pub mod approval_dialog;
+pub mod approval_web;
 pub mod cli;
 pub mod external_executor;
 pub mod http_transport;

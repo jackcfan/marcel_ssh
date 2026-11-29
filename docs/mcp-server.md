@@ -168,6 +168,7 @@ root shell 挂在网上。真要远程用，走 SSH 隧道或 Tailscale 之类�
 | `connection_id` | string | ✅ | 连接 ID |
 | `command` | string | ✅ | shell 命令 |
 | `timeout_ms` | integer | | 超时毫秒，默认 30000，范围 1000–300000 |
+| `description` | string | | 命令目的（一句话，会显示在审批窗口的「Agent 自述」里） |
 
 ```jsonc
 // 返回
@@ -390,8 +391,8 @@ root shell 挂在网上。真要远程用，走 SSH 隧道或 Tailscale 之类�
 外部调用的命令**会经过** Marcel SSH 内置的命令风险评估（`RiskAssessor`），按你在
 「设置 → MCP 服务」里选定的权限模式（Agent / Plan / Auto，默认 **Agent**）判定：
 危险命令（`Deny` 档，如递归删除系统关键目录、写块设备）**一律拒绝**；需要人工审批
-的命令，因为 MCP 是无人值守的（没有审批弹窗），会被**直接拦截**并返回一句说明，
-让外部 agent 改写重试。
+的命令会弹出审批窗口请你确认（Windows），当前环境无法弹窗时（例如没有桌面会话）
+会**直接拦截**并返回一句说明，让外部 agent 改写重试。
 
 > 复用「安全与审批」里的规则，不是另起一套：你为内置 agent 调的规则、命令名单、
 > 受保护路径、Auto 的强制审批开关，对 MCP 外部调用同样生效。

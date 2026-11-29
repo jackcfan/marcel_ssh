@@ -61,6 +61,18 @@ pub struct ApprovalDetail {
     /// 这次调用命中的风险规则 id（规则表或自定义规则）；没有命中为空。
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub rule_ids: Vec<String>,
+    /// 多条命令的逐条分段（`;` / 换行切分，见 `command_exec::segments`）。
+    ///
+    /// **只有 >1 条时才带**：单条命令保持前端原来的 `$ 命令` 渲染，不显示序号。
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub command_segments: Option<Vec<String>>,
+}
+
+/// 从工具参数里取 `command` 并切成多条；只有 >1 条才返回（单条不编号）。
+fn command_segments_from_arguments(arguments: &serde_json::Value) -> Option<Vec<String>> {
+    let command = arguments.get("command")?.as_str()?;
+    let segments = crate::command_exec::segments::split_command_segments(command);
+    (segments.len() > 1).then_some(segments)
 }
 
 /// 提问请求详情
@@ -306,6 +318,7 @@ impl AgentInteractionManager {
             Self::resolve_context_names(app, &session_id, &conversation_id).await;
 
         let (tx, rx) = oneshot::channel();
+        let command_segments = command_segments_from_arguments(&arguments);
         let approval_detail = ApprovalDetail {
             tool_call_id: tool_call_id.clone(),
             tool_name: tool_name.to_string(),
@@ -314,6 +327,7 @@ impl AgentInteractionManager {
             reasons: model_reasons.map(|r| r.to_vec()),
             metadata,
             rule_ids,
+            command_segments,
         };
 
         let is_head = {
@@ -813,6 +827,24 @@ mod tests {
         assert_eq!(before, after);
         assert!(!after.to_string().contains("actual-secret"));
         assert!(after.get("question").is_none());
+    }
+
+    #[test]
+    fn command_segments_only_for_multi_command_arguments() {
+        assert_eq!(
+            command_segments_from_arguments(&serde_json::json!({ "command": "echo a; echo b" })),
+            Some(vec!["echo a".to_string(), "echo b".to_string()])
+        );
+        assert_eq!(
+            command_segments_from_arguments(&serde_json::json!({ "command": "echo a" })),
+            None,
+            "单条不编号，保持旧渲染"
+        );
+        assert_eq!(command_segments_from_arguments(&serde_json::json!({})), None);
+        assert_eq!(
+            command_segments_from_arguments(&serde_json::json!({ "command": 42 })),
+            None
+        );
     }
 }
 

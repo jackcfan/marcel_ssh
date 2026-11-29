@@ -124,6 +124,8 @@ export default function ApprovalDialog({
   const isExecuteCommand = toolSpec(toolCall.name)?.payload === 'command';
   const path = typeof toolCall.arguments?.path === 'string' ? toolCall.arguments.path : '';
   const cleanedCmd = isExecuteCommand ? cleanExecuteCommandArgs(toolCall.arguments) : null;
+  // 多条命令的逐条分段（后端切好）。单条不带 → 走原来的 `$ 命令` 渲染。
+  const commandSegments = toolCall.commandSegments;
   // 多机操控：命令带 host = 跨机执行，审批必须醒目提示目标机器（安全护栏）。
   const targetHost =
     typeof toolCall.arguments?.host === 'string' && toolCall.arguments.host.trim()
@@ -281,12 +283,28 @@ export default function ApprovalDialog({
           ) : isExecuteCommand && cleanedCmd?.main ? (
             <div className="space-y-2">
               <div className="rounded-lg bg-surface-sunken border border-edge overflow-hidden">
-                <div className="flex items-start gap-2 px-3 py-2">
-                  <span className="text-fg-tertiary font-mono text-meta select-none leading-relaxed">$</span>
-                  <code className="flex-1 min-w-0 font-mono text-meta text-fg whitespace-pre-wrap break-words leading-relaxed">
-                    {cleanedCmd.main}
-                  </code>
-                </div>
+                {commandSegments && commandSegments.length > 1 ? (
+                  /* 多条命令：一行一条 + 序号。序号承担装订线，不再画 `$`。 */
+                  <ol className="px-3 py-2 space-y-1">
+                    {commandSegments.map((segment, index) => (
+                      <li key={index} className="flex items-start gap-2">
+                        <span className="shrink-0 min-w-[2.5ch] text-right font-mono text-meta tabular-nums text-fg-tertiary select-none leading-relaxed">
+                          {index + 1}.
+                        </span>
+                        <code className="flex-1 min-w-0 font-mono text-meta text-fg whitespace-pre-wrap break-words leading-relaxed">
+                          {segment}
+                        </code>
+                      </li>
+                    ))}
+                  </ol>
+                ) : (
+                  <div className="flex items-start gap-2 px-3 py-2">
+                    <span className="text-fg-tertiary font-mono text-meta select-none leading-relaxed">$</span>
+                    <code className="flex-1 min-w-0 font-mono text-meta text-fg whitespace-pre-wrap break-words leading-relaxed">
+                      {cleanedCmd.main}
+                    </code>
+                  </div>
+                )}
                 {Object.keys(shownExtras).length > 0 && (
                   <pre className="px-3 py-2 border-t border-edge/60 font-mono text-caption text-fg-secondary whitespace-pre-wrap break-words max-h-40 overflow-y-auto">
                     {JSON.stringify(shownExtras, null, 2)}

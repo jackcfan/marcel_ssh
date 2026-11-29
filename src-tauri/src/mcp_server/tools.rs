@@ -167,7 +167,7 @@ impl ToolRegistry {
     fn ssh_execute_schema() -> serde_json::Value {
         json!({
             "name": "ssh_execute",
-            "description": "在远程服务器上执行 SSH 命令。返回标准输出、标准错误和退出码。sudo 可自动使用已保存的 sudo 密码或当前连接的 SSH 登录密码，但不会弹密码框；没有可用凭据时会报错。命令会按设置里选定的权限模式（agent / plan / auto）做风险评估：危险命令一律拒绝，需要审批的命令在 MCP 下会被拦截（MCP 无审批弹窗）。",
+            "description": "在远程服务器上执行 SSH 命令。返回标准输出、标准错误和退出码。sudo 可自动使用已保存的 sudo 密码或当前连接的 SSH 登录密码，但不会弹密码框；没有可用凭据时会报错。命令会按设置里选定的权限模式（agent / plan / auto）做风险评估：危险命令一律拒绝，需要审批的命令会弹出审批窗口由用户确认，弹不出窗口时被拦截。",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -185,6 +185,10 @@ impl ToolRegistry {
                         "default": 30000,
                         "minimum": 1000,
                         "maximum": 300000
+                    },
+                    "description": {
+                        "type": "string",
+                        "description": "可选。一句话说明这条命令要做什么、为什么（会显示在审批窗口的「Agent 自述」里，帮你向用户交代目的）"
                     }
                 },
                 "required": ["connection_id", "command"],
@@ -438,7 +442,7 @@ impl ToolRegistry {
         注意：任务执行期间无法向用户提问，所以任务描述要把目标和约束说清楚。\
         sudo 同样不会弹密码框：只能用已保存的 sudo 密码或当前连接的 SSH 登录密码，\
         没有可用凭据或被拒时会失败，不要指望在任务里临时问密码。\
-        安全提示：任务里的命令会按设置里选定的权限模式做风险评估；危险命令一律拒绝，需要审批的命令会被拦截（MCP 无审批弹窗）。",
+        安全提示：任务里的命令会按设置里选定的权限模式做风险评估；危险命令一律拒绝，需要审批的命令会弹出审批窗口由用户确认，弹不出窗口时被拦截。",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -504,11 +508,13 @@ impl ToolRegistry {
 
         let timeout_ms = arguments.get("timeout_ms").and_then(|v| v.as_u64());
 
+        let description = arguments.get("description").and_then(|v| v.as_str());
+
         // 命令执行前过权限闸门：危险命令拒绝、需要审批的命令在无头 MCP 下拦截。
         // 放在工具层而非 `execute_command` 内部，是为了不拦 `get_working_directory` /
         // `test_connection` 内部的只读探针（`pwd` / `echo OK` / `uname -sr`）。
         self.executor
-            .check_command(command)
+            .check_command(connection_id, command, description)
             .await
             .map_err(map_app_error)?;
 
@@ -1025,6 +1031,17 @@ mod tests {
         let required = schema["inputSchema"]["required"].as_array().unwrap();
         assert!(required.contains(&json!("connection_id")));
         assert!(required.contains(&json!("command")));
+    }
+
+    #[test]
+    fn ssh_execute_description_is_optional() {
+        let schema = ToolRegistry::ssh_execute_schema();
+        assert!(schema["inputSchema"]["properties"]["description"].is_object());
+        let required = schema["inputSchema"]["required"].as_array().unwrap();
+        assert!(
+            !required.contains(&json!("description")),
+            "description 必须可选"
+        );
     }
 
     #[tokio::test]

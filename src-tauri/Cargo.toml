@@ -108,11 +108,13 @@ minisign-verify = "0.2"
 # Windows 系统通知点击激活：tauri-plugin-notification 未暴露 Activated 钩子，
 # 直接用它的底层同版本 crate 挂 on_activated → 聚焦主窗口。
 tauri-winrt-notification = "0.7"
-# MCP 无头路径（stdio）的审批弹窗：没有 AppHandle/WebView，直接用 Win32 TaskDialog。
-# 0.62 已在依赖树里（tauri 链），不额外多编一份。
-windows = { version = "0.62", features = [
+# MCP 无头路径（stdio）的审批弹窗：一个真实的 WebView 窗口（tao 事件循环 + wry），
+# 样式与界面内审批同源。两者都已在 Cargo.lock（tauri 依赖链），加为直接依赖不多编一份。
+tao = "0.34"
+wry = "0.54"
+# 去掉审批窗口标题栏上的最小化/最大化/关闭按钮（WS_* 样式位）。0.52 已在依赖树里。
+windows-sys = { version = "0.52", features = [
     "Win32_Foundation",
-    "Win32_UI_Controls",
     "Win32_UI_WindowsAndMessaging",
 ] }
 

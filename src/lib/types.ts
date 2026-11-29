@@ -692,6 +692,8 @@ export interface ToolCallInfo {
   reasons?: string[];
   /** 这次调用命中的风险规则 id（审批弹窗据此展示规则名并给出调整入口）。 */
   ruleIds?: string[];
+  /** 多条命令的逐条分段（后端切好；单条时不带，保持旧的 `$ 命令` 渲染）。 */
+  commandSegments?: string[];
   /** Preview metadata for approval (e.g. edit_file file_content). */
   metadata?: Record<string, unknown>;
 }
@@ -1376,6 +1378,8 @@ export interface ActiveInteractionPayload {
     metadata?: Record<string, unknown>;
     /** 命中的风险规则 id（规则表或自定义规则）。 */
     ruleIds?: string[];
+    /** 多条命令的逐条分段（后端按 `;` / 换行切好；单条时不带）。 */
+    commandSegments?: string[];
   };
   question?: {
     questionId: string;

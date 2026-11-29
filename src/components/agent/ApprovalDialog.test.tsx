@@ -708,4 +708,24 @@ describe('ApprovalDialog 的超长正文', () => {
     // 拒绝也在同一条底栏里 —— 两个答案要在一起，不能只钉住一个
     expect((footer as HTMLElement).contains(button('拒绝'))).toBe(true);
   });
+
+  it('多条命令逐条编号展示', () => {
+    render(true, true, {
+      ...TOOL_CALL,
+      arguments: { command: 'echo a; echo b' },
+      commandSegments: ['echo a', 'echo b'],
+    });
+    const lines = Array.from(container.querySelectorAll('ol > li'));
+    expect(lines).toHaveLength(2);
+    expect(lines[0].textContent).toContain('1.');
+    expect(lines[0].textContent).toContain('echo a');
+    expect(lines[1].textContent).toContain('2.');
+    expect(lines[1].textContent).toContain('echo b');
+  });
+
+  it('单条命令保持 $ 提示、不出现编号列表', () => {
+    render();
+    expect(container.querySelector('ol > li')).toBeNull();
+    expect(container.textContent).toContain('$');
+  });
 });

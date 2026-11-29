@@ -1,0 +1,479 @@
+<!doctype html>
+<html lang="zh-CN">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>MCP 操作需要批准 · Marcel SSH</title>
+    <style>
+      /* 令牌与 src/styles/globals.css 同值：zinc 面 4 层、fg 4 档、indigo 主色、
+         界面字体栈、字号 11/12/13/14/16、overlay 阴影。改主题令牌时这里要一起对。 */
+      :root {
+        --bg: #09090b;
+        --divider: #27272a;
+        --fg: #f4f4f5;
+        --fg-2: #a1a1aa;
+        --fg-3: #71717a;
+        --surface: #18181b;
+        --sunken: #09090b;
+        --edge: #3f3f46;
+        --field: color-mix(in oklab, var(--fg) 6%, transparent);
+        --field-edge: color-mix(in oklab, var(--fg) 11%, transparent);
+        --field-edge-hover: color-mix(in oklab, var(--fg) 20%, transparent);
+        --fill: color-mix(in oklab, var(--fg) 11%, transparent);
+        --fill-strong: color-mix(in oklab, var(--fg) 16%, transparent);
+        --accent: #6c78e6;
+        --accent-hover: #565dd8;
+        --accent-focus: #8c9af1;
+        --danger: #f87171;
+        --font-sans: 'Segoe UI Variable Text', 'Segoe UI', 'PingFang SC', 'HarmonyOS Sans SC',
+          'Microsoft YaHei UI', 'Microsoft YaHei', system-ui, sans-serif;
+        --font-mono: 'Cascadia Mono', 'Consolas', 'JetBrains Mono', ui-monospace, monospace;
+      }
+      @media (prefers-color-scheme: light) {
+        :root {
+          --bg: #f4f4f5;
+          --divider: #e4e4e7;
+          --fg: #18181b;
+          --fg-2: #52525b;
+          --fg-3: #71717a;
+          --surface: #fafafa;
+          --sunken: #f4f4f5;
+          --edge: #e4e4e7;
+          --field: #ffffff;
+          --field-edge: color-mix(in oklab, var(--fg) 14%, transparent);
+          --field-edge-hover: color-mix(in oklab, var(--fg) 24%, transparent);
+          --danger: #dc2626;
+        }
+      }
+      * {
+        box-sizing: border-box;
+      }
+      html,
+      body {
+        margin: 0;
+        height: 100%;
+      }
+      body {
+        background: var(--bg);
+        color: var(--fg);
+        font-family: var(--font-sans);
+        font-size: 13px;
+        line-height: 20px;
+        -webkit-font-smoothing: antialiased;
+      }
+      /* 窗口本身就是这张「弹窗」：无边框、无外边距、无圆角，整窗铺满。
+         正文、底部操作条两段纵排；正文区自己滚，操作条永远钉在底部。 */
+      .panel {
+        display: flex;
+        flex-direction: column;
+        width: 100%;
+        height: 100%;
+        background: var(--bg);
+      }
+      .body {
+        flex: 1;
+        min-height: 0;
+        overflow: hidden;
+        padding: 16px 20px;
+        display: flex;
+        flex-direction: column;
+        gap: 12px;
+      }
+      .cmd {
+        flex: 0 1 auto;
+        /* 约 10 行命令后出滚动条；窗口底部还有自述 / 原因 / 规则，留出空间。 */
+        max-height: 55vh;
+        overflow: auto;
+        padding: 10px 12px;
+        background: var(--sunken);
+        border: 1px solid var(--edge);
+        border-radius: 8px;
+      }
+      .cmd-single {
+        display: flex;
+        align-items: flex-start;
+        gap: 8px;
+      }
+      /* 多条命令：一行一条、带序号（见 load() 里的 renderSegments）。 */
+      .segments {
+        display: flex;
+        flex-direction: column;
+        gap: 4px;
+        margin: 0;
+        padding: 0;
+        list-style: none;
+      }
+      .segments li {
+        display: flex;
+        align-items: flex-start;
+        gap: 8px;
+      }
+      .segments .num {
+        flex-shrink: 0;
+        min-width: 2.5ch;
+        text-align: right;
+        color: var(--fg-3);
+        font-family: var(--font-mono);
+        font-size: 13px;
+        line-height: 20px;
+        user-select: none;
+      }
+      .segments .seg {
+        flex: 1;
+        min-width: 0;
+        font-family: var(--font-mono);
+        font-size: 13px;
+        line-height: 20px;
+        white-space: pre-wrap;
+        word-break: break-word;
+      }
+      /* `hidden` 属性和 `.segments { display:flex }` 同为作者/元素级样式时会被盖掉。 */
+      [hidden] {
+        display: none !important;
+      }
+      .prompt {
+        color: var(--fg-3);
+        font-family: var(--font-mono);
+        font-size: 13px;
+        line-height: 20px;
+        user-select: none;
+      }
+      .cmd-text {
+        margin: 0;
+        flex: 1;
+        min-width: 0;
+        font-family: var(--font-mono);
+        font-size: 13px;
+        line-height: 20px;
+        white-space: pre-wrap;
+        word-break: break-word;
+      }
+      .target {
+        color: var(--fg-2);
+        font-size: 12px;
+        line-height: 18px;
+      }
+      .target strong {
+        color: #fbbf24;
+        font-weight: 600;
+      }
+      .meta {
+        display: flex;
+        align-items: flex-start;
+        gap: 6px;
+        font-size: 12px;
+        line-height: 18px;
+      }
+      .meta-key {
+        flex-shrink: 0;
+        color: var(--fg-3);
+      }
+      .meta-icon {
+        flex-shrink: 0;
+        color: #fbbf24;
+      }
+      .reason-line {
+        color: var(--fg);
+      }
+      .rule-line {
+        color: var(--fg-2);
+      }
+      .reason {
+        color: inherit;
+        font-size: 12px;
+        line-height: 18px;
+        white-space: pre-wrap;
+        word-break: break-word;
+      }
+      .status {
+        display: none;
+        padding: 10px 12px;
+        border-radius: 8px;
+        background: var(--fill);
+        color: var(--fg-2);
+        font-size: 12px;
+      }
+      .status.show {
+        display: block;
+      }
+      .status.ok {
+        color: var(--fg);
+      }
+      .footer {
+        display: flex;
+        align-items: center;
+        gap: 8px;
+        padding: 12px 20px 14px;
+        border-top: 1px solid var(--divider);
+      }
+      input[type='text'] {
+        flex: 1;
+        min-width: 0;
+        padding: 6px 10px;
+        font: inherit;
+        font-size: 13px;
+        color: var(--fg);
+        background: var(--field);
+        border: 1px solid var(--field-edge);
+        border-radius: 8px;
+        outline: none;
+        transition: border-color 120ms, box-shadow 120ms;
+      }
+      input[type='text']::placeholder {
+        color: var(--fg-3);
+      }
+      input[type='text']:hover:not(:disabled):not(:focus) {
+        border-color: var(--field-edge-hover);
+      }
+      input[type='text']:focus {
+        border-color: var(--accent);
+        box-shadow: 0 0 0 3px color-mix(in oklab, var(--accent) 22%, transparent);
+      }
+      button {
+        font: inherit;
+        font-size: 13px;
+        line-height: 20px;
+        padding: 6px 14px;
+        border-radius: 8px;
+        border: 1px solid transparent;
+        cursor: pointer;
+        transition: background-color 120ms, transform 60ms, opacity 120ms;
+        white-space: nowrap;
+      }
+      button:active:not(:disabled) {
+        transform: scale(0.97);
+      }
+      button:disabled {
+        opacity: 0.45;
+        cursor: not-allowed;
+      }
+      .secondary {
+        background: var(--fill);
+        color: var(--fg);
+      }
+      .secondary:hover:not(:disabled) {
+        background: var(--fill-strong);
+      }
+      .primary {
+        background: var(--accent);
+        color: #fff;
+      }
+      .primary:hover:not(:disabled) {
+        background: var(--accent-hover);
+      }
+      .primary:focus-visible,
+      .secondary:focus-visible {
+        outline: 2px solid var(--accent-focus);
+        outline-offset: 2px;
+      }
+    </style>
+  </head>
+  <body>
+    <main class="panel" role="dialog" aria-label="MCP 操作批准">
+      <div class="body">
+        <div id="target" class="target" hidden></div>
+
+        <div class="cmd">
+          <div id="cmd-single" class="cmd-single">
+            <span class="prompt" aria-hidden="true">$</span>
+            <pre id="command" class="cmd-text" aria-label="待执行的命令">加载中…</pre>
+          </div>
+          <ol id="segments" class="segments" hidden></ol>
+        </div>
+
+        <div id="purpose" class="meta" hidden>
+          <span class="meta-key">Agent 自述：</span><span id="purpose-text"></span>
+        </div>
+
+        <div id="reason-wrap" class="meta reason-line" hidden>
+          <span class="meta-icon" aria-hidden="true">⚠</span><span id="reason" class="reason"></span>
+        </div>
+
+        <div id="rule-wrap" class="meta rule-line" hidden>
+          <span class="meta-key">规则：</span><span id="rule-text"></span>
+        </div>
+
+        <div id="status" class="status" role="status" aria-live="polite"></div>
+      </div>
+
+      <footer class="footer">
+        <input
+          id="reject-reason"
+          type="text"
+          placeholder="拒绝原因（可选，会告诉 Agent）"
+          aria-label="拒绝原因"
+          disabled
+        />
+        <button id="reject" type="button" class="secondary" disabled>拒绝</button>
+        <button id="approve" type="button" class="primary" disabled>批准</button>
+      </footer>
+    </main>
+
+    <script>
+      (function () {
+        var id = decodeURIComponent(location.pathname.split('/').filter(Boolean).pop() || '');
+        var $ = function (sel) {
+          return document.querySelector(sel);
+        };
+        var statusEl = $('#status');
+        var approveBtn = $('#approve');
+        var rejectBtn = $('#reject');
+        var reasonInput = $('#reject-reason');
+        var answered = false;
+
+        function showStatus(text, ok) {
+          statusEl.textContent = text;
+          statusEl.className = 'status show' + (ok ? ' ok' : '');
+        }
+
+        function lockOut(text) {
+          approveBtn.disabled = true;
+          rejectBtn.disabled = true;
+          reasonInput.disabled = true;
+          showStatus(text, true);
+        }
+
+        // 多条命令：把 detail.segments 渲染成 `1.` `2.` 列表，隐藏单条 `$` 块。
+        function renderSegments(segments) {
+          if (!Array.isArray(segments) || segments.length <= 1) {
+            return;
+          }
+          $('#cmd-single').hidden = true;
+          var list = $('#segments');
+          list.textContent = '';
+          segments.forEach(function (segment, index) {
+            var item = document.createElement('li');
+            var num = document.createElement('span');
+            num.className = 'num';
+            num.textContent = index + 1 + '.';
+            var text = document.createElement('code');
+            text.className = 'seg';
+            text.textContent = segment;
+            item.appendChild(num);
+            item.appendChild(text);
+            list.appendChild(item);
+          });
+          list.hidden = false;
+        }
+
+        function load() {
+          fetch('/approve/' + encodeURIComponent(id) + '/detail', {
+            headers: { Accept: 'application/json' },
+          })
+            .then(function (r) {
+              if (!r.ok) {
+                throw new Error('gone');
+              }
+              return r.json();
+            })
+            .then(function (detail) {
+              // 一律用 textContent：命令正文可能来自被污染的远端内容。
+              $('#command').textContent = detail.command;
+
+              var target = (detail.target || '').trim();
+              var targetEl = $('#target');
+              if (target) {
+                targetEl.textContent = '';
+                targetEl.append('在 ');
+                var host = document.createElement('strong');
+                host.textContent = target;
+                targetEl.append(host);
+                targetEl.append(' 上执行');
+                targetEl.hidden = false;
+              } else {
+                targetEl.hidden = true;
+              }
+
+              var purpose = (detail.purpose || '').trim();
+              $('#purpose-text').textContent = purpose;
+              $('#purpose').hidden = !purpose;
+
+              var reason = (detail.reason || '').trim();
+              $('#reason').textContent = reason;
+              $('#reason-wrap').hidden = !reason;
+
+              var rule = (detail.rule || '').trim();
+              $('#rule-text').textContent = rule;
+              $('#rule-wrap').hidden = !rule;
+
+              renderSegments(detail.segments);
+              approveBtn.disabled = false;
+              rejectBtn.disabled = false;
+              reasonInput.disabled = false;
+            })
+            .catch(function () {
+              lockOut('该审批已处理，可以关闭此窗口。');
+            });
+        }
+
+        function answer(approved) {
+          answered = true;
+          var body = { approved: approved };
+          if (!approved) {
+            var reason = reasonInput.value.trim();
+            if (reason) {
+              body.reason = reason;
+            }
+          }
+          approveBtn.disabled = true;
+          rejectBtn.disabled = true;
+          reasonInput.disabled = true;
+          fetch('/approve/' + encodeURIComponent(id), {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify(body),
+          })
+            .then(function (r) {
+              lockOut(r.ok ? (approved ? '已批准，可以关闭此窗口。' : '已拒绝，可以关闭此窗口。') : '该审批已处理，可以关闭此窗口。');
+            })
+            .catch(function () {
+              lockOut('提交失败，请关闭此窗口后重试。');
+            });
+        }
+
+        approveBtn.addEventListener('click', function () {
+          if (!approveBtn.disabled) {
+            answer(true);
+          }
+        });
+        rejectBtn.addEventListener('click', function () {
+          if (!rejectBtn.disabled) {
+            answer(false);
+          }
+        });
+        reasonInput.addEventListener('keydown', function (e) {
+          if (e.key === 'Enter' && !reasonInput.disabled) {
+            e.preventDefault();
+            answer(false);
+          }
+        });
+        document.addEventListener('keydown', function (e) {
+          // 只在焦点不在理由输入框时把 Enter 当「批准」；不绑定 Esc（关窗即拒绝，
+          // 避免误触把危险操作拒掉）。
+          if (e.key === 'Enter' && document.activeElement !== reasonInput && !approveBtn.disabled) {
+            e.preventDefault();
+            answer(true);
+          }
+        });
+
+        // 关标签页 / 刷新 = 放弃这次审批。窗口路径有关窗回调，浏览器兜底没有——
+        // 这里用 sendBeacon 尽力补一条「拒绝」，避免 MCP 调用一直挂着等不到答案。
+        window.addEventListener('beforeunload', function () {
+          if (answered) {
+            return;
+          }
+          try {
+            navigator.sendBeacon(
+              '/approve/' + encodeURIComponent(id),
+              new Blob([JSON.stringify({ approved: false })], { type: 'application/json' })
+            );
+          } catch (e) {
+            /* 尽力而为，失败就按无答案处理 */
+          }
+        });
+
+        load();
+      })();
+    </script>
+  </body>
+</html>

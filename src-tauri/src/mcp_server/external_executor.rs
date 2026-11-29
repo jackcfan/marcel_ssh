@@ -22,7 +22,7 @@ use crate::config::connections::{ConnectionStore, SavedConnection};
 use crate::config::settings::AppSettings;
 use crate::data::JsonStore;
 use crate::error::AppError;
-use crate::mcp_server::approval_gate::McpApprovalGate;
+use crate::mcp_server::approval_gate::{ApprovalTarget, McpApprovalGate};
 use crate::mcp_server::sftp_ops::{FileInfo, SftpExecutor, TransferResult};
 use crate::ssh::auth::AuthMethod;
 use crate::ssh::connection::ConnectionConfig;
@@ -304,14 +304,54 @@ impl ExternalExecutor {
         })
     }
 
+    /// 按连接反查审批要展示的目标（best-effort：查不到返回 `None`，不影响审批）。
+    ///
+    /// 堡垒机连接的 `host` / `username` 是堡垒机入口，真实目标在
+    /// `target_address` / `target_account`；两者任缺一个表示落在堡垒机菜单、没有
+    /// 具体目标机，此时省略目标行（否则会拼出 `"@"` 这种误导性标签）。
+    async fn approval_target(&self, connection_id: &str) -> Option<ApprovalTarget> {
+        let conn = self.saved_connection(connection_id).await.ok()?;
+        let (username, host) = if conn.connection_type.as_deref() == Some("bastion") {
+            (
+                conn.target_account.unwrap_or_default(),
+                conn.target_address.unwrap_or_default(),
+            )
+        } else {
+            (conn.username, conn.host)
+        };
+        if username.trim().is_empty() || host.trim().is_empty() {
+            return None;
+        }
+        Some(ApprovalTarget { username, host })
+    }
+
     /// 命令执行前的权限闸门检查（`ssh_execute` 工具与 `agent_task` 内部命令共用）。
     ///
     /// 刻意放在工具层而不是 `execute_command` 内部：`execute_command` 还被
     /// `get_working_directory`（`pwd`）与 `test_connection`（`echo OK` / `uname -sr`）
     /// 这类只读诊断当内部探针用，那些不该被命令审批拦住。
-    pub async fn check_command(&self, command: &str) -> Result<(), AppError> {
+    pub async fn check_command(
+        &self,
+        connection_id: &str,
+        command: &str,
+        purpose: Option<&str>,
+    ) -> Result<(), AppError> {
         if let Some(gate) = &self.approval_gate {
-            gate.check_command(command).await?;
+            let target = self.approval_target(connection_id).await;
+            gate.check_command(command, target.as_ref(), purpose).await?;
+        }
+        Ok(())
+    }
+
+    /// SFTP 远端路径的权限闸门检查（实现同 `check_command`，只传目标不传命令目的）。
+    async fn check_remote_path(
+        &self,
+        connection_id: &str,
+        remote_path: &str,
+    ) -> Result<(), AppError> {
+        if let Some(gate) = &self.approval_gate {
+            let target = self.approval_target(connection_id).await;
+            gate.check_remote_path(remote_path, target.as_ref()).await?;
         }
         Ok(())
     }
@@ -571,9 +611,7 @@ impl ExternalExecutor {
         local_path: &str,
         remote_path: &str,
     ) -> Result<TransferResult, AppError> {
-        if let Some(gate) = &self.approval_gate {
-            gate.check_remote_path(remote_path).await?;
-        }
+        self.check_remote_path(connection_id, remote_path).await?;
         let session_id = self.ensure_session(connection_id).await?;
         self.sftp_executor
             .upload(&session_id, local_path, remote_path)
@@ -586,9 +624,7 @@ impl ExternalExecutor {
         remote_path: &str,
         local_path: &str,
     ) -> Result<TransferResult, AppError> {
-        if let Some(gate) = &self.approval_gate {
-            gate.check_remote_path(remote_path).await?;
-        }
+        self.check_remote_path(connection_id, remote_path).await?;
         let session_id = self.ensure_session(connection_id).await?;
         self.sftp_executor
             .download(&session_id, remote_path, local_path)
@@ -610,9 +646,7 @@ impl ExternalExecutor {
         remote_path: &str,
         recursive: bool,
     ) -> Result<(), AppError> {
-        if let Some(gate) = &self.approval_gate {
-            gate.check_remote_path(remote_path).await?;
-        }
+        self.check_remote_path(connection_id, remote_path).await?;
         let session_id = self.ensure_session(connection_id).await?;
         self.sftp_executor
             .delete(&session_id, remote_path, recursive)
@@ -666,6 +700,124 @@ impl ExternalExecutor {
 mod tests {
     use super::*;
     use crate::config::settings::{AppSettings, EnvironmentVariable};
+    use crate::mcp_server::approval_gate::{ApprovalPrompt, ApprovalRequest, PromptAnswer};
+
+    struct RecordingPrompt(Arc<std::sync::Mutex<Vec<ApprovalRequest>>>);
+
+    #[async_trait::async_trait]
+    impl ApprovalPrompt for RecordingPrompt {
+        async fn ask(&self, request: ApprovalRequest) -> PromptAnswer {
+            self.0.lock().unwrap().push(request);
+            PromptAnswer::Approved
+        }
+    }
+
+    /// 一个带「记录型审批闸门」的执行器，外加一条端口非 22 的已保存连接。
+    async fn executor_with_recording_gate(
+    ) -> (
+        ExternalExecutor,
+        String,
+        Arc<std::sync::Mutex<Vec<ApprovalRequest>>>,
+    ) {
+        let ssh = crate::SshManager::new();
+        let dir = std::env::temp_dir().join(format!("marcel-exec-gate-{}", uuid::Uuid::new_v4()));
+        let exec_mgr = Arc::new(
+            CommandExecutionManager::new(
+                ssh.clone(),
+                dir.join("jobs_temp"),
+                dir.join("ledger.jsonl"),
+            )
+            .await,
+        );
+        let store = JsonStore::new(&dir, ConnectionStore::new(), None);
+        let executor = ExternalExecutor::new(store, exec_mgr, Arc::new(ssh));
+        let id = executor
+            .create_connection(
+                "prod",
+                "prod.example.com",
+                2222,
+                "deploy",
+                "password",
+                Some("pw"),
+                None,
+                None,
+            )
+            .await
+            .unwrap();
+        let seen = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let settings = JsonStore::new(&dir, AppSettings::default(), None);
+        let gate = crate::mcp_server::approval_gate::McpApprovalGate::with_prompt(
+            settings,
+            Arc::new(RecordingPrompt(seen.clone())),
+        );
+        (executor.with_approval_gate(Arc::new(gate)), id, seen)
+    }
+
+    #[tokio::test]
+    async fn check_command_resolves_target_from_saved_connection() {
+        let (executor, id, seen) = executor_with_recording_gate().await;
+        executor
+            .check_command(&id, "systemctl restart nginx", Some("重启 nginx"))
+            .await
+            .expect("批准后应放行");
+        let req = seen.lock().unwrap().last().cloned().unwrap();
+        assert_eq!(req.target.unwrap().label(), "deploy@prod.example.com");
+    }
+
+    #[tokio::test]
+    async fn unknown_connection_still_asks_without_target() {
+        let (executor, _id, seen) = executor_with_recording_gate().await;
+        executor
+            .check_command("missing", "systemctl restart nginx", None)
+            .await
+            .expect("目标查不到不能拦截审批");
+        let req = seen.lock().unwrap().last().cloned().unwrap();
+        assert!(req.target.is_none());
+        assert!(req.purpose.is_none());
+    }
+
+    /// 堡垒机连接的 host/username 为空，真实目标在 target_address/target_account；
+    /// 审批目标必须显示目标机，而不是拼出一个「@」。
+    async fn make_bastion(executor: &ExternalExecutor, id: &str, target: Option<(&str, &str)>) {
+        executor
+            .connection_store
+            .mutate_transient(|store| {
+                let mut conn = store.get_by_id(id).cloned().expect("连接应存在");
+                conn.connection_type = Some("bastion".into());
+                conn.host.clear();
+                conn.username.clear();
+                if let Some((account, address)) = target {
+                    conn.target_account = Some(account.into());
+                    conn.target_address = Some(address.into());
+                }
+                store.replace_keeping_order(conn);
+            })
+            .await;
+    }
+
+    #[tokio::test]
+    async fn check_command_uses_bastion_target_machine() {
+        let (executor, id, seen) = executor_with_recording_gate().await;
+        make_bastion(&executor, &id, Some(("ops", "10.0.0.8"))).await;
+        executor
+            .check_command(&id, "systemctl restart nginx", None)
+            .await
+            .expect("批准后应放行");
+        let req = seen.lock().unwrap().last().cloned().unwrap();
+        assert_eq!(req.target.unwrap().label(), "ops@10.0.0.8");
+    }
+
+    #[tokio::test]
+    async fn bastion_without_target_omits_target_line() {
+        let (executor, id, seen) = executor_with_recording_gate().await;
+        make_bastion(&executor, &id, None).await;
+        executor
+            .check_command(&id, "systemctl restart nginx", None)
+            .await
+            .expect("批准后应放行");
+        let req = seen.lock().unwrap().last().cloned().unwrap();
+        assert!(req.target.is_none(), "没有目标机时应省略目标行，而不是显示 @");
+    }
 
     #[test]
     fn dead_session_errors_are_classified_for_retry() {

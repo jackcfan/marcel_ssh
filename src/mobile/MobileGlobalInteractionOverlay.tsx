@@ -141,6 +141,7 @@ export default function MobileGlobalInteractionOverlay() {
           reasons: current.approval.reasons,
           metadata: current.approval.metadata,
           ruleIds: current.approval.ruleIds,
+          commandSegments: current.approval.commandSegments,
         }}
         onOpenRiskRule={(ruleId) => {
           // 先收起面板（不作答），再去设置里定位那条规则；审批仍挂在悬浮胶囊上。
