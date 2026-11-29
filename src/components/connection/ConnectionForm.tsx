@@ -6,18 +6,22 @@ import {
   buildSavedConnection,
   keyUsageCount,
   parsePortInput,
+  referencedUndefinedEnvVars,
   secretSaveFailedMessage,
   shouldResetPortOnBlur,
   validateConnectionForm,
 } from '@/lib/connectionFormModel';
 import { describeAlgorithm, shortFingerprint } from '@/lib/privateKey';
+import { portNumber } from '@/lib/privacy';
 import { useConnectionStore } from '@/stores/connectionStore';
+import { useSettingsStore } from '@/stores/settingsStore';
 import Button from '@/components/ui/Button';
 import Input from '@/components/ui/Input';
 import Modal from '@/components/ui/Modal';
 import Select from '@/components/ui/Select';
 import PasswordPrompt from './PasswordPrompt';
 import KeyManager from './KeyManager';
+import TagInput from './TagInput';
 
 interface Props {
   connection?: SavedConnection;
@@ -42,7 +46,9 @@ export default function ConnectionForm({
 }: Props) {
   const [name, setName] = useState(connection?.name ?? '');
   const [host, setHost] = useState(connection?.host ?? '');
-  const [port, setPort] = useState(connection?.port ?? DEFAULT_PORT);
+  const [port, setPort] = useState<number>(
+    connection ? portNumber(connection.port) : DEFAULT_PORT,
+  );
   const [portInput, setPortInput] = useState(String(connection?.port ?? DEFAULT_PORT));
   const [username, setUsername] = useState(connection?.username ?? '');
   const [authMethod, setAuthMethod] = useState(connection?.authMethod ?? 'Password');
@@ -68,6 +74,7 @@ export default function ConnectionForm({
     null,
   );
   const [group, setGroup] = useState(connection?.group ?? '');
+  const [tags, setTags] = useState<string[]>(connection?.tags ?? []);
   const [errors, setErrors] = useState<Record<string, string>>({});
   const [passwordPromptOpen, setPasswordPromptOpen] = useState(false);
   /** 「重设密码」浮层上一次保存失败的原因（浮层留在原地让用户重试）。 */
@@ -76,7 +83,9 @@ export default function ConnectionForm({
   // Jump host
   const [useJump, setUseJump] = useState(connection?.useJump ?? false);
   const [jumpHost, setJumpHost] = useState(connection?.jumpHost ?? '');
-  const [jumpPort, setJumpPort] = useState(connection?.jumpPort ?? DEFAULT_PORT);
+  const [jumpPort, setJumpPort] = useState<number>(
+    portNumber(connection?.jumpPort ?? DEFAULT_PORT),
+  );
   const [jumpPortInput, setJumpPortInput] = useState(String(connection?.jumpPort ?? DEFAULT_PORT));
   const [jumpUsername, setJumpUsername] = useState(connection?.jumpUsername ?? '');
   const [jumpAuthMethod, setJumpAuthMethod] = useState<JumpAuthMethod>(
@@ -93,7 +102,9 @@ export default function ConnectionForm({
   // Bastion (JumpServer)
   const [connectionType, setConnectionType] = useState(connection?.connectionType ?? '');
   const [bastionHost, setBastionHost] = useState(connection?.bastionHost ?? '');
-  const [bastionPort, setBastionPort] = useState(connection?.bastionPort ?? DEFAULT_PORT);
+  const [bastionPort, setBastionPort] = useState<number>(
+    portNumber(connection?.bastionPort ?? DEFAULT_PORT),
+  );
   const [bastionPortInput, setBastionPortInput] = useState(
     String(connection?.bastionPort ?? DEFAULT_PORT),
   );
@@ -104,6 +115,7 @@ export default function ConnectionForm({
   const [bastionOtpSeed, setBastionOtpSeed] = useState('');
 
   const connections = useConnectionStore((s) => s.connections);
+  const environmentVariables = useSettingsStore((s) => s.settings.environmentVariables);
 
   // 密钥库列表：进入表单时载入；密钥库弹层关闭后重载（期间可能刚导入或删过）。
   // keyManagerTarget 回到 null 就是"弹层刚关上"，这样导入完立刻能在下拉里看到。
@@ -175,15 +187,16 @@ export default function ConnectionForm({
       existing: connection,
       name,
       host,
-      port,
+      port: portInput,
       username,
       authMethod,
       keyId,
       keyPath,
       group,
+      tags,
       useJump,
       jumpHost,
-      jumpPort,
+      jumpPort: jumpPortInput,
       jumpUsername,
       jumpAuthMethod,
       jumpKeyId,
@@ -191,7 +204,7 @@ export default function ConnectionForm({
       connectionType,
       bastionHost,
       bastionUsername,
-      bastionPort,
+      bastionPort: bastionPortInput,
       targetAddress,
       targetAccount,
     });
@@ -201,14 +214,14 @@ export default function ConnectionForm({
       name,
       host,
       username,
-      port,
+      port: portInput,
       authMethod,
       keyId,
       keyPath,
       useJump,
       jumpHost,
       jumpUsername,
-      jumpPort,
+      jumpPort: jumpPortInput,
       jumpAuthMethod,
       jumpKeyId,
       jumpKeyPath,
@@ -217,9 +230,10 @@ export default function ConnectionForm({
       connectionType,
       bastionHost,
       bastionUsername,
-      bastionPort,
+      bastionPort: bastionPortInput,
       targetAddress,
       targetAccount,
+      tags,
     });
     setErrors(next);
     return Object.keys(next).length === 0;
@@ -320,6 +334,27 @@ export default function ConnectionForm({
     // 报给宿主放在 onSave **之后**：宿主可能在自己的 onSave 里清错误（连接列表就是），
     // 先说再清等于没说。
     if (secretWarning) onSecretsSaveError(secretWarning);
+    // 引用了未定义环境变量：不拦保存，但提醒一句（连接时 Rust 侧会报「未定义」）。
+    const undefinedVars = referencedUndefinedEnvVars(environmentVariables, [
+      host,
+      username,
+      portInput,
+      jumpHost,
+      jumpUsername,
+      jumpPortInput,
+      bastionHost,
+      bastionUsername,
+      bastionPortInput,
+      targetAddress,
+      targetAccount,
+      keyPath,
+      jumpKeyPath,
+    ]);
+    if (undefinedVars.length > 0) {
+      onSecretsSaveError(
+        `引用了未定义的环境变量：${undefinedVars.map((v) => `\${${v}}`).join('、')}，连接时可能失败`,
+      );
+    }
   };
 
   const handleTest = () => {
@@ -370,7 +405,7 @@ export default function ConnectionForm({
         </div>
         <Input
           label="端口"
-          type="number"
+          type="text"
           value={portInput}
           onChange={(e) => {
             const val = e.target.value;
@@ -622,7 +657,7 @@ export default function ConnectionForm({
             </div>
             <Input
               label="堡垒机端口"
-              type="number"
+              type="text"
               value={bastionPortInput}
               onChange={(e) => {
                 const val = e.target.value;
@@ -692,6 +727,8 @@ export default function ConnectionForm({
         placeholder="生产环境"
       />
 
+      <TagInput value={tags} onChange={setTags} />
+
       {connectionType !== 'bastion' && (
         <>
           {/* Jump host (ProxyJump) */}
@@ -731,7 +768,7 @@ export default function ConnectionForm({
               </div>
               <Input
                 label="端口"
-                type="number"
+                type="text"
                 value={jumpPortInput}
                 onChange={(e) => {
                   const val = e.target.value;

@@ -261,7 +261,7 @@ impl crate::sync::storage::SftpConnector for TestSftpConnector {
         self.ssh
             .connect_headless(crate::ssh::connection::ConnectionConfig {
                 host: self.saved.host.clone(),
-                port: self.saved.port,
+                port: self.saved.port.resolve()?,
                 username: self.saved.username.clone(),
                 auth_method: crate::ssh::auth::AuthMethod::Password { password },
                 connection_id: None,

@@ -362,6 +362,7 @@ impl SyncManager {
             backends: Arc::new(ProductionBackends::new(
                 wiring.ssh_manager,
                 wiring.stores.connections.clone(),
+                wiring.stores.settings.clone(),
             )),
             events: events.clone(),
             now_ms: Arc::new(wall_clock_ms),

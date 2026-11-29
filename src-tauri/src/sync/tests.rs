@@ -576,7 +576,7 @@ fn conn(id: &str, name: &str, host: &str, user: &str) -> SavedConnection {
         id: id.into(),
         name: name.into(),
         host: host.into(),
-        port: 22,
+        port: 22.into(),
         username: user.into(),
         auth_method: "Password".into(),
         key_path: None,
@@ -597,6 +597,7 @@ fn conn(id: &str, name: &str, host: &str, user: &str) -> SavedConnection {
         bastion_username: None,
         target_address: None,
         target_account: None,
+        tags: vec![],
     }
 }
 

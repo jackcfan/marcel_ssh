@@ -380,3 +380,50 @@ describe('密钥链写入失败要出声', () => {
     expect(alertText()).toBe('');
   });
 });
+
+describe('标签搜索与悬停提示', () => {
+  function typeSearch(text: string) {
+    const input = document.querySelector<HTMLInputElement>(
+      'input[placeholder="搜索连接..."]',
+    );
+    if (!input) throw new Error('找不到搜索框');
+    const setter = Object.getOwnPropertyDescriptor(
+      HTMLInputElement.prototype,
+      'value',
+    )!.set!;
+    setter.call(input, text);
+    input.dispatchEvent(new Event('input', { bubbles: true }));
+  }
+
+  function rowTitle(name: string): string {
+    const row = Array.from(
+      document.querySelectorAll<HTMLButtonElement>('[data-conn-id]'),
+    ).find((el) => el.textContent?.includes(name));
+    return row?.querySelector('[title]')?.getAttribute('title') ?? '';
+  }
+
+  it('搜索框能按标签匹配到连接', () => {
+    mocks.connections = [{ ...PW_CONN, name: '数据库', host: '1.2.3.4', tags: ['生产'] }];
+
+    render();
+    act(() => typeSearch('生产'));
+
+    expect(document.body.textContent).toContain('数据库');
+  });
+
+  it('有标签的连接悬停提示含「标签」', () => {
+    mocks.connections = [{ ...PW_CONN, tags: ['生产', '堡垒机'] }];
+
+    render();
+
+    expect(rowTitle('生产机')).toContain('标签：生产、堡垒机');
+  });
+
+  it('无标签连接悬停 title 不含「标签」', () => {
+    mocks.connections = [{ ...PW_CONN, tags: undefined }];
+
+    render();
+
+    expect(rowTitle('生产机')).not.toContain('标签');
+  });
+});

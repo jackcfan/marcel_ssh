@@ -140,7 +140,7 @@ fn connections_sample() -> Value {
         id: "c-1".into(),
         name: "服务器".into(),
         host: "example.com".into(),
-        port: 22,
+        port: 22.into(),
         username: "root".into(),
         auth_method: "PrivateKey".into(),
         key_path: Some("/home/u/.ssh/id_ed25519".into()),
@@ -149,7 +149,7 @@ fn connections_sample() -> Value {
         last_connected: Some(chrono::Utc::now()),
         use_jump: true,
         jump_host: Some("jump.example.com".into()),
-        jump_port: Some(2222),
+        jump_port: Some(2222.into()),
         jump_username: Some("jumpuser".into()),
         jump_auth_method: Some("Password".into()),
         jump_key_path: Some("/home/u/.ssh/jump".into()),
@@ -161,6 +161,7 @@ fn connections_sample() -> Value {
         bastion_username: None,
         target_address: None,
         target_account: None,
+        tags: vec![],
     });
     serde_json::to_value(&store).expect("连接可序列化")
 }

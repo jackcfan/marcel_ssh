@@ -11,6 +11,7 @@ import {
   validateConnectionForm,
 } from '@/lib/connectionFormModel';
 import { describeAlgorithm, shortFingerprint } from '@/lib/privateKey';
+import { portNumber } from '@/lib/privacy';
 import { useConnectionStore } from '@/stores/connectionStore';
 import KeyManager from '@/components/connection/KeyManager';
 import MobileSheet from './ui/MobileSheet';
@@ -82,6 +83,7 @@ export default function MobileConnectionForm({
   const [hasSecret, setHasSecret] = useState(false);
   const [secretDirty, setSecretDirty] = useState(false);
   const [group, setGroup] = useState('');
+  const [tags, setTags] = useState<string[]>([]);
   /** Optional main credential (password or key passphrase) saved to keychain. */
   const [secret, setSecret] = useState('');
   /**
@@ -129,14 +131,15 @@ export default function MobileConnectionForm({
     if (!open) return;
     setName(connection?.name ?? '');
     setHost(connection?.host ?? '');
-    const mainPort = connection?.port ?? DEFAULT_PORT;
+    const mainPort = portNumber(connection?.port ?? DEFAULT_PORT);
     setPort(mainPort);
-    setPortInput(String(mainPort));
+    setPortInput(String(connection?.port ?? DEFAULT_PORT));
     setUsername(connection?.username ?? '');
     setAuthMethod(connection?.authMethod ?? 'Password');
     setKeyPath(connection?.keyPath ?? '');
     setKeyId(connection?.keyId ?? '');
     setGroup(connection?.group ?? '');
+    setTags(connection?.tags ?? []);
     setSecret('');
     setHasSecret(false);
     setSecretDirty(false);
@@ -147,9 +150,9 @@ export default function MobileConnectionForm({
     setSaving(false);
     setUseJump(connection?.useJump ?? false);
     setJumpHost(connection?.jumpHost ?? '');
-    const jPort = connection?.jumpPort ?? DEFAULT_PORT;
+    const jPort = portNumber(connection?.jumpPort ?? DEFAULT_PORT);
     setJumpPort(jPort);
-    setJumpPortInput(String(jPort));
+    setJumpPortInput(String(connection?.jumpPort ?? DEFAULT_PORT));
     setJumpUsername(connection?.jumpUsername ?? '');
     setJumpAuthMethod(connection?.jumpAuthMethod ?? 'withTarget');
     setJumpKeyPath(connection?.jumpKeyPath ?? '');
@@ -160,9 +163,9 @@ export default function MobileConnectionForm({
     setHasJumpPassphrase(false);
     setConnectionType(connection?.connectionType ?? '');
     setBastionHost(connection?.bastionHost ?? '');
-    const bPort = connection?.bastionPort ?? DEFAULT_PORT;
+    const bPort = portNumber(connection?.bastionPort ?? DEFAULT_PORT);
     setBastionPort(bPort);
-    setBastionPortInput(String(bPort));
+    setBastionPortInput(String(connection?.bastionPort ?? DEFAULT_PORT));
     setBastionUsername(connection?.bastionUsername ?? '');
     setTargetAddress(connection?.targetAddress ?? '');
     setTargetAccount(connection?.targetAccount ?? '');
@@ -248,15 +251,16 @@ export default function MobileConnectionForm({
       existing: connection,
       name,
       host,
-      port,
+      port: portInput,
       username,
       authMethod,
       keyId,
       keyPath,
       group,
+      tags,
       useJump,
       jumpHost,
-      jumpPort,
+      jumpPort: jumpPortInput,
       jumpUsername,
       jumpAuthMethod,
       jumpKeyId,
@@ -264,7 +268,7 @@ export default function MobileConnectionForm({
       connectionType,
       bastionHost,
       bastionUsername,
-      bastionPort,
+      bastionPort: bastionPortInput,
       targetAddress,
       targetAccount,
     });
@@ -274,14 +278,14 @@ export default function MobileConnectionForm({
       name,
       host,
       username,
-      port,
+      port: portInput,
       authMethod,
       keyId,
       keyPath,
       useJump,
       jumpHost,
       jumpUsername,
-      jumpPort,
+      jumpPort: jumpPortInput,
       jumpAuthMethod,
       jumpKeyId,
       jumpKeyPath,
@@ -290,9 +294,10 @@ export default function MobileConnectionForm({
       connectionType,
       bastionHost,
       bastionUsername,
-      bastionPort,
+      bastionPort: bastionPortInput,
       targetAddress,
       targetAccount,
+      tags,
     });
     setErrors(next);
     return Object.keys(next).length === 0;

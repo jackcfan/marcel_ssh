@@ -13,6 +13,41 @@ pub enum RemotePlatform {
     Unix,
 }
 
+/// 端口字段：老数据是纯数字（`Number`），新数据可以是 `${key}` 引用（`Ref`）。
+///
+/// 用 `#[serde(untagged)]` 保证向后兼容：旧 `connections.json` 里的 `"port": 22`（数字）
+/// 反序列化成 `Number(22)`，`"port": "${db_port}"` 反序列化成 `Ref(...)`。
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(untagged)]
+pub enum PortSpec {
+    Number(u16),
+    Ref(String),
+}
+
+impl From<u16> for PortSpec {
+    fn from(n: u16) -> Self {
+        PortSpec::Number(n)
+    }
+}
+
+impl PortSpec {
+    /// 解析成 u16。纯数字（`Number` 或纯数字 `Ref`）直接解析；含 `${...}` 的引用在连接时
+    /// 由 `env_vars::resolve_port` 展开（见 `commands/ssh.rs`）。
+    pub fn resolve(&self) -> Result<u16, crate::error::AppError> {
+        match self {
+            PortSpec::Number(n) => Ok(*n),
+            PortSpec::Ref(s) if !s.contains("${") => {
+                s.trim()
+                    .parse::<u16>()
+                    .map_err(|_| crate::error::AppError::Config(format!("端口不是合法数字：{s}")))
+            }
+            PortSpec::Ref(s) => Err(crate::error::AppError::Config(format!(
+                "端口环境变量需在连接时展开：{s}"
+            ))),
+        }
+    }
+}
+
 /// A saved SSH connection configuration.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -20,7 +55,7 @@ pub struct SavedConnection {
     pub id: String,
     pub name: String,
     pub host: String,
-    pub port: u16,
+    pub port: PortSpec,
     pub username: String,
     pub auth_method: String,
     pub key_path: Option<String>,
@@ -36,7 +71,7 @@ pub struct SavedConnection {
     #[serde(default)]
     pub jump_host: Option<String>,
     #[serde(default)]
-    pub jump_port: Option<u16>,
+    pub jump_port: Option<PortSpec>,
     #[serde(default)]
     pub jump_username: Option<String>,
     /// `withTarget` | `Password` | `PrivateKey`
@@ -58,7 +93,7 @@ pub struct SavedConnection {
     pub bastion_host: Option<String>,
     /// 堡垒机 SSH 端口。
     #[serde(default)]
-    pub bastion_port: Option<u16>,
+    pub bastion_port: Option<PortSpec>,
     /// 堡垒机登录用户名。
     #[serde(default)]
     pub bastion_username: Option<String>,
@@ -68,6 +103,9 @@ pub struct SavedConnection {
     /// 目标机账号（可选；与 `target_address` 成对）。
     #[serde(default)]
     pub target_account: Option<String>,
+    /// 多个标签（列表悬停提示 + 搜索匹配用）。旧数据没有这个字段。
+    #[serde(default)]
+    pub tags: Vec<String>,
 }
 
 /// Store for managing saved SSH connections.
@@ -185,7 +223,7 @@ mod tests {
             id: id.into(),
             name: format!("name-{id}"),
             host: "127.0.0.1".into(),
-            port: 22,
+            port: PortSpec::Number(22),
             username: "root".into(),
             auth_method: "Agent".into(),
             key_path: None,
@@ -206,6 +244,7 @@ mod tests {
             bastion_username: None,
             target_address: None,
             target_account: None,
+            tags: vec![],
         }
     }
 
@@ -339,7 +378,7 @@ mod tests {
         .unwrap();
         assert_eq!(c.connection_type.as_deref(), Some("bastion"));
         assert_eq!(c.bastion_host.as_deref(), Some("10.11.0.3"));
-        assert_eq!(c.bastion_port, Some(7850));
+        assert_eq!(c.bastion_port, Some(PortSpec::Number(7850)));
         assert_eq!(c.bastion_username.as_deref(), Some("gang.wu"));
         assert_eq!(c.target_address.as_deref(), Some("10.11.6.27"));
         assert_eq!(c.target_account.as_deref(), Some("gitlab-runner"));
@@ -352,5 +391,42 @@ mod tests {
         assert_eq!(old.connection_type, None);
         assert_eq!(old.bastion_host, None);
         assert_eq!(old.target_address, None);
+    }
+
+    #[test]
+    fn tags_deserialize_with_default_for_old_data() {
+        let old: SavedConnection = serde_json::from_str(
+            r#"{"id":"x","name":"旧","host":"1.2.3.4","port":22,"username":"root","authMethod":"Password"}"#,
+        )
+        .unwrap();
+        assert!(old.tags.is_empty(), "老数据缺 tags 字段必须回落空数组");
+    }
+
+    #[test]
+    fn tags_roundtrip() {
+        let c: SavedConnection = serde_json::from_str(
+            r#"{"id":"x","name":"n","host":"h","port":22,"username":"u","authMethod":"Password","tags":["生产","堡垒机"]}"#,
+        )
+        .unwrap();
+        assert_eq!(c.tags, vec!["生产", "堡垒机"]);
+        let json = serde_json::to_string(&c).unwrap();
+        assert!(json.contains("\"tags\":[\"生产\",\"堡垒机\"]"));
+    }
+
+    #[test]
+    fn port_spec_deserializes_number_and_string() {
+        let n: PortSpec = serde_json::from_str("22").unwrap();
+        assert_eq!(n.resolve().unwrap(), 22);
+        let r: PortSpec = serde_json::from_str("\"${db_port}\"").unwrap();
+        assert!(matches!(r, PortSpec::Ref(s) if s == "${db_port}"));
+    }
+
+    #[test]
+    fn old_connection_port_number_still_loads() {
+        let c: SavedConnection = serde_json::from_str(
+            r#"{"id":"x","name":"n","host":"h","port":22,"username":"u","authMethod":"Password"}"#,
+        )
+        .unwrap();
+        assert!(matches!(c.port, PortSpec::Number(22)));
     }
 }

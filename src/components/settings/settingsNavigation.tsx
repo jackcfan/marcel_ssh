@@ -1,5 +1,5 @@
 import type React from 'react';
-import { Bell, Bookmark, Bot, Cloud, Cpu, Info, Monitor, Wrench } from 'lucide-react';
+import { Bell, Bookmark, Bot, Cloud, Cpu, Info, Key, Monitor, Wrench } from 'lucide-react';
 import {
   SETTINGS_PAGES,
   type SettingsGroupId,
@@ -26,6 +26,7 @@ export const SETTINGS_SECTION_SPAN: Record<string, SettingsSectionSpan> = {
   'settings-agent-system-prompt': 'full',
   'settings-agent-limits': 'full',
   'settings-notification': 'half',
+  'settings-environment-variables': 'full',
   'settings-conversations': 'half',
   'settings-memory': 'full',
   // 作用域目录 + 列表 + 整理助手，窄了列表就挤成一条缝
@@ -66,6 +67,10 @@ const DESKTOP_PAGE_LAYOUT: Record<SettingsPageId, { icon: React.ReactNode; secti
   notification: {
     icon: <Bell className="w-4 h-4" />,
     sections: ['settings-notification'],
+  },
+  environment: {
+    icon: <Key className="w-4 h-4" />,
+    sections: ['settings-environment-variables'],
   },
   sync: {
     icon: <Cloud className="w-4 h-4" />,

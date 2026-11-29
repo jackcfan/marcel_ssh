@@ -17,6 +17,7 @@ export type SettingsPageId =
   | 'tools'
   | 'appearance'
   | 'notification'
+  | 'environment'
   | 'sync'
   | 'about';
 
@@ -88,6 +89,13 @@ export const SETTINGS_PAGES: readonly SettingsPage[] = [
     description: 'Agent 事件提醒与后台保活',
     group: 'app',
     aliases: ['通知与后台', '后台保活'],
+  },
+  {
+    id: 'environment',
+    title: '环境变量',
+    description: '连接里可用 ${key} 引用的键值',
+    group: 'app',
+    aliases: ['env', '变量'],
   },
   {
     id: 'sync',

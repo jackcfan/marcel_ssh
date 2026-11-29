@@ -313,3 +313,22 @@ pub async fn config_delete_jev_api_key() -> Result<(), AppError> {
     keychain::delete(&SecretSlot::JevApiKey)?;
     Ok(())
 }
+
+/// Save an encrypted environment variable value (`env:{key}`). 原始值永不回传 WebView。
+#[tauri::command]
+pub async fn config_save_env_var_value(key: String, value: String) -> Result<(), AppError> {
+    keychain::set(&SecretSlot::EnvVarValue(key), &value)
+}
+
+/// Check whether an encrypted environment variable has a value on this device.
+/// 安全：只回布尔，绝不把值回给前端。
+#[tauri::command]
+pub async fn config_has_env_var_value(key: String) -> Result<bool, AppError> {
+    keychain::has(&SecretSlot::EnvVarValue(key))
+}
+
+/// Remove an encrypted environment variable value from the keychain.
+#[tauri::command]
+pub async fn config_delete_env_var_value(key: String) -> Result<(), AppError> {
+    keychain::delete(&SecretSlot::EnvVarValue(key))
+}

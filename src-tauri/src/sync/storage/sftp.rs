@@ -50,9 +50,10 @@ use tokio::time::Instant;
 
 use super::{is_hidden_name, rel_segments, RemoteEntry, StorageError, SyncStorage};
 use crate::config::connections::ConnectionStore;
+use crate::config::settings::AppSettings;
 use crate::data::JsonStore;
 use crate::error::AppError;
-use crate::ssh::connection::SshManager;
+use crate::ssh::connection::{ConnectionConfig, SshManager};
 use crate::ssh::sftp_shared::session_unusable;
 
 /// 空闲多久后断开连接。
@@ -77,18 +78,26 @@ pub trait SftpConnector: Send + Sync {
 pub struct SavedConnectionConnector {
     ssh: SshManager,
     connections: JsonStore<ConnectionStore>,
+    settings: JsonStore<AppSettings>,
 }
 
 impl SavedConnectionConnector {
-    /// `ssh` 必须是 GUI 那份（known_hosts 同一份）；`connections` 是 `AppState.connection_store`。
-    pub fn new(ssh: SshManager, connections: JsonStore<ConnectionStore>) -> Self {
-        Self { ssh, connections }
+    /// `ssh` 必须是 GUI 那份（known_hosts 同一份）；`connections` 是 `AppState.connection_store`；
+    /// `settings` 用来在装配连接时解析 `${key}` 环境变量（必须注入真实设置，而非空的默认设置）。
+    pub fn new(
+        ssh: SshManager,
+        connections: JsonStore<ConnectionStore>,
+        settings: JsonStore<AppSettings>,
+    ) -> Self {
+        Self {
+            ssh,
+            connections,
+            settings,
+        }
     }
-}
 
-#[async_trait]
-impl SftpConnector for SavedConnectionConnector {
-    async fn connect(&self, connection_id: &str) -> Result<String, AppError> {
+    /// 装配同步用的无头连接配置（解析 `${key}` 环境变量）。拆出来是为了能单测环境变量解析。
+    async fn build_config(&self, connection_id: &str) -> Result<ConnectionConfig, AppError> {
         // 先 clone 出来再放锁：`build_saved_connection_config` 会读密钥链，不该持着读锁做。
         let saved = {
             let store = self.connections.read().await;
@@ -99,12 +108,26 @@ impl SftpConnector for SavedConnectionConnector {
                 "同步用的服务器连接已经被删除了，请在同步设置里重新选择存储位置。".into(),
             )
         })?;
-        let mut config =
-            crate::commands::ssh::build_saved_connection_config(&saved, connection_id, false)?;
+        // 环境变量按**真实设置**解析：服务器连接里若引用了 `${key}`，用空默认设置会报「未定义」。
+        let settings = self.settings.snapshot().await;
+        let mut config = crate::commands::ssh::build_saved_connection_config(
+            &saved,
+            connection_id,
+            false,
+            &settings,
+        )?;
         // 同步用的无头会话**不带** connection_id：它不是用户打开的会话，不该被「按连接找会话」
         // 的逻辑（多机操控的目标解析、Agent 的会话选择）当成这台服务器的终端会话挑中。凭据早在
         // 上面按 connection_id 装配完了，这里清掉不影响认证。
         config.connection_id = None;
+        Ok(config)
+    }
+}
+
+#[async_trait]
+impl SftpConnector for SavedConnectionConnector {
+    async fn connect(&self, connection_id: &str) -> Result<String, AppError> {
+        let config = self.build_config(connection_id).await?;
         self.ssh.connect_headless(config).await
     }
 }
@@ -671,14 +694,20 @@ impl SftpStorage {
     }
 
     /// 生产构造：`ssh` 用 `AppState.ssh_manager`（known_hosts 同一份），`connections` 用
-    /// `AppState.connection_store`。
+    /// `AppState.connection_store`，`settings` 用 `AppState` 的设置存储（解析服务器连接里的
+    /// `${key}` 环境变量）。
     pub fn for_saved_connection(
         ssh: SshManager,
         connections: JsonStore<ConnectionStore>,
+        settings: JsonStore<AppSettings>,
         connection_id: &str,
         root: &str,
     ) -> Self {
-        let connector = Arc::new(SavedConnectionConnector::new(ssh.clone(), connections));
+        let connector = Arc::new(SavedConnectionConnector::new(
+            ssh.clone(),
+            connections,
+            settings,
+        ));
         Self::new(ssh, connector, connection_id, root)
     }
 

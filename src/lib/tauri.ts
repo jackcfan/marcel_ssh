@@ -964,6 +964,24 @@ export async function saveBastionOtpSeed(
   return invoke("config_save_bastion_otp_seed", { connectionId, seed });
 }
 
+/** 保存一条加密环境变量的值到钥匙串（原始值不回传前端）。 */
+export async function saveEnvVarValue(
+  key: string,
+  value: string,
+): Promise<void> {
+  return invoke("config_save_env_var_value", { key, value });
+}
+
+/** 本设备上这条加密环境变量有没有值（只回布尔）。 */
+export async function hasEnvVarValue(key: string): Promise<boolean> {
+  return invoke<boolean>("config_has_env_var_value", { key });
+}
+
+/** 删除一条加密环境变量的值。 */
+export async function deleteEnvVarValue(key: string): Promise<void> {
+  return invoke("config_delete_env_var_value", { key });
+}
+
 export async function hasBastionOtpSeed(connectionId: string): Promise<boolean> {
   return invoke<boolean>("config_has_bastion_otp_seed", { connectionId });
 }

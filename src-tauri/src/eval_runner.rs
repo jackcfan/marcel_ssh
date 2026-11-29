@@ -658,7 +658,7 @@ fn run_job() {
                     id: EVAL_CONNECTION_ID.into(),
                     name: job.ssh.name.clone(),
                     host: job.ssh.host.clone(),
-                    port: job.ssh.port,
+                    port: job.ssh.port.into(),
                     username: job.ssh.username.clone(),
                     auth_method: "Password".into(),
                     key_path: None,
@@ -679,6 +679,7 @@ fn run_job() {
                     bastion_username: None,
                     target_address: None,
                     target_account: None,
+                    tags: vec![],
                 });
                 Ok(())
             })

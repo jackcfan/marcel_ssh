@@ -284,13 +284,14 @@ async fn spawn_connection(
     app: &tauri::AppHandle,
 ) -> Result<String, AppError> {
     let saved = conn.clone();
-    let auth_method = crate::commands::ssh::build_connect_auth_method(&saved)?;
-    let jump = crate::commands::ssh::build_jump_config(&saved, &saved.id, &auth_method)?;
+    let settings = state.settings.snapshot().await;
+    let auth_method = crate::commands::ssh::build_connect_auth_method(&saved, &settings)?;
+    let jump = crate::commands::ssh::build_jump_config(&saved, &saved.id, &auth_method, &settings)?;
 
     let config = ConnectionConfig {
-        host: saved.host.clone(),
-        port: saved.port,
-        username: saved.username.clone(),
+        host: crate::config::env_vars::resolve(&saved.host, &settings)?,
+        port: crate::config::env_vars::resolve_port(&saved.port, &settings)?,
+        username: crate::config::env_vars::resolve(&saved.username, &settings)?,
         auth_method,
         connection_id: Some(saved.id.clone()),
         trust_new_host_key: false,

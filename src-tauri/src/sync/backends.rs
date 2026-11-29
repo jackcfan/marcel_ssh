@@ -12,6 +12,7 @@ use super::storage::{
     MemoryStorage, SftpStorage, StorageConfig, StorageError, SyncStorage, WebDavStorage,
 };
 use crate::config::connections::ConnectionStore;
+use crate::config::settings::AppSettings;
 use crate::data::JsonStore;
 use crate::ssh::connection::SshManager;
 
@@ -57,11 +58,20 @@ pub trait BackendFactory: Send + Sync {
 pub struct ProductionBackends {
     ssh: SshManager,
     connections: JsonStore<ConnectionStore>,
+    settings: JsonStore<AppSettings>,
 }
 
 impl ProductionBackends {
-    pub fn new(ssh: SshManager, connections: JsonStore<ConnectionStore>) -> Self {
-        Self { ssh, connections }
+    pub fn new(
+        ssh: SshManager,
+        connections: JsonStore<ConnectionStore>,
+        settings: JsonStore<AppSettings>,
+    ) -> Self {
+        Self {
+            ssh,
+            connections,
+            settings,
+        }
     }
 }
 
@@ -88,6 +98,7 @@ impl BackendFactory for ProductionBackends {
             } => Ok(Arc::new(SftpStorage::for_saved_connection(
                 self.ssh.clone(),
                 self.connections.clone(),
+                self.settings.clone(),
                 connection_id,
                 root,
             ))),

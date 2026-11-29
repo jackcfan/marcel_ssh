@@ -175,7 +175,7 @@ mod tests {
             id: id.into(),
             name: name.into(),
             host: "h".into(),
-            port: 22,
+            port: 22.into(),
             username: "u".into(),
             auth_method: "password".into(),
             key_path: None,
@@ -196,6 +196,7 @@ mod tests {
             bastion_username: None,
             target_address: None,
             target_account: None,
+            tags: vec![],
         }
     }
 

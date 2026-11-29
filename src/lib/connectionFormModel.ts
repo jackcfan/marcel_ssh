@@ -14,14 +14,14 @@ export interface ConnectionFormValues {
   name: string;
   host: string;
   username: string;
-  port: number;
+  port: number | string;
   authMethod: string;
   keyId: string;
   keyPath: string;
   useJump: boolean;
   jumpHost: string;
   jumpUsername: string;
-  jumpPort: number;
+  jumpPort: number | string;
   jumpAuthMethod: JumpAuthMethod;
   jumpKeyId: string;
   jumpKeyPath: string;
@@ -32,9 +32,11 @@ export interface ConnectionFormValues {
   connectionType: string;
   bastionHost: string;
   bastionUsername: string;
-  bastionPort: number;
+  bastionPort: number | string;
   targetAddress: string;
   targetAccount: string;
+  /** 多个标签（chip 录入，落盘为去空白去空串数组）。 */
+  tags: string[];
 }
 
 /**
@@ -51,7 +53,10 @@ export function validateConnectionForm(
   if (values.connectionType === 'bastion') {
     if (!values.bastionHost.trim()) errors.bastionHost = '堡垒机主机为必填项';
     if (!values.bastionUsername.trim()) errors.bastionUsername = '堡垒机用户名为必填项';
-    if (values.bastionPort < 1 || values.bastionPort > 65535) {
+    if (
+      typeof values.bastionPort === 'number' &&
+      (values.bastionPort < 1 || values.bastionPort > 65535)
+    ) {
       errors.bastionPort = '端口必须在 1-65535 之间';
     }
     if (!!values.targetAddress.trim() !== !!values.targetAccount.trim()) {
@@ -61,7 +66,7 @@ export function validateConnectionForm(
   }
   if (!values.host.trim()) errors.host = '主机为必填项';
   if (!values.username.trim()) errors.username = '用户名为必填项';
-  if (values.port < 1 || values.port > 65535) {
+  if (typeof values.port === 'number' && (values.port < 1 || values.port > 65535)) {
     errors.port = '端口必须在 1-65535 之间';
   }
   if (values.authMethod === 'PrivateKey' && !values.keyId && !values.keyPath.trim()) {
@@ -70,7 +75,10 @@ export function validateConnectionForm(
   if (values.useJump) {
     if (!values.jumpHost.trim()) errors.jumpHost = '跳板机主机为必填项';
     if (!values.jumpUsername.trim()) errors.jumpUsername = '跳板机用户名为必填项';
-    if (values.jumpPort < 1 || values.jumpPort > 65535) {
+    if (
+      typeof values.jumpPort === 'number' &&
+      (values.jumpPort < 1 || values.jumpPort > 65535)
+    ) {
       errors.jumpPort = '端口必须在 1-65535 之间';
     }
     if (
@@ -96,7 +104,7 @@ export interface ConnectionFormDraft {
   existing?: Pick<SavedConnection, 'id' | 'lastConnected' | 'host' | 'remotePlatform'>;
   name: string;
   host: string;
-  port: number;
+  port: number | string;
   username: string;
   authMethod: string;
   keyId: string;
@@ -104,7 +112,7 @@ export interface ConnectionFormDraft {
   group: string;
   useJump: boolean;
   jumpHost: string;
-  jumpPort: number;
+  jumpPort: number | string;
   jumpUsername: string;
   jumpAuthMethod: JumpAuthMethod;
   jumpKeyId: string;
@@ -112,9 +120,11 @@ export interface ConnectionFormDraft {
   connectionType: string;
   bastionHost: string;
   bastionUsername: string;
-  bastionPort: number;
+  bastionPort: number | string;
   targetAddress: string;
   targetAccount: string;
+  /** 标签（去空白去空串后落盘）。 */
+  tags: string[];
 }
 
 /**
@@ -148,6 +158,7 @@ export function buildSavedConnection(draft: ConnectionFormDraft): SavedConnectio
       bastionUsername,
       targetAddress: targetAddress || undefined,
       targetAccount: targetAccount || undefined,
+      tags: draft.tags.map((t) => t.trim()).filter(Boolean),
     };
   }
   const host = draft.host.trim();
@@ -182,6 +193,7 @@ export function buildSavedConnection(draft: ConnectionFormDraft): SavedConnectio
       draft.useJump && draft.jumpAuthMethod === 'PrivateKey'
         ? draft.jumpKeyId || undefined
         : undefined,
+    tags: draft.tags.map((t) => t.trim()).filter(Boolean),
   };
 }
 
@@ -215,6 +227,25 @@ export function parsePortInput(raw: string): number | null {
  */
 export function shouldResetPortOnBlur(raw: string): boolean {
   return !raw || Number.isNaN(parseInt(raw, 10));
+}
+
+/**
+ * 收集字段里引用但未定义的环境变量 key（软警告用，不拦截保存）。
+ * 精确匹配 `${key}`；只扫字符串字段（端口是数字时跳过）。
+ */
+export function referencedUndefinedEnvVars(
+  envVars: ReadonlyArray<{ key: string }>,
+  fields: ReadonlyArray<string | number | undefined>,
+): string[] {
+  const defined = new Set(envVars.map((v) => v.key));
+  const referenced = new Set<string>();
+  for (const field of fields) {
+    if (typeof field !== 'string') continue;
+    for (const m of field.matchAll(/\$\{([^}]+)\}/g)) {
+      referenced.add(m[1]);
+    }
+  }
+  return [...referenced].filter((key) => !defined.has(key));
 }
 
 /** 密钥链写入失败提示的两种口径：表单里存凭证 vs 连接途中存凭证。 */

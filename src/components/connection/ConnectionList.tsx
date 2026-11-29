@@ -97,6 +97,18 @@ function scrollableAncestor(el: HTMLElement | null): HTMLElement | null {
   return null;
 }
 
+/** 连接行的悬停提示：上次连接时间 + 标签（有才拼）。 */
+function connectionRowTitle(conn: SavedConnection): string | undefined {
+  const parts: string[] = [];
+  if (conn.lastConnected) {
+    parts.push(`上次连接：${new Date(conn.lastConnected).toLocaleDateString()}`);
+  }
+  if (conn.tags?.length) {
+    parts.push(`标签：${conn.tags.join('、')}`);
+  }
+  return parts.length ? parts.join('；') : undefined;
+}
+
 export default function ConnectionList() {
   const connections = useConnectionStore((s) => s.connections);
   const loaded = useConnectionStore((s) => s.loaded);
@@ -207,11 +219,14 @@ export default function ConnectionList() {
     fetchConnections();
   }, [fetchConnections]);
 
-  const filteredConnections = connections.filter(
-    (c) =>
-      c.name.toLowerCase().includes(searchQuery.toLowerCase()) ||
-      c.host.toLowerCase().includes(searchQuery.toLowerCase()),
-  );
+  const filteredConnections = connections.filter((c) => {
+    const q = searchQuery.toLowerCase();
+    return (
+      c.name.toLowerCase().includes(q) ||
+      c.host.toLowerCase().includes(q) ||
+      (c.tags ?? []).some((t) => t.toLowerCase().includes(q))
+    );
+  });
 
   const isFiltering = searchQuery.trim().length > 0;
 
@@ -1094,11 +1109,7 @@ export default function ConnectionList() {
                         >
                           <div
                             className="flex h-full min-w-0 items-center gap-2"
-                            title={
-                              conn.lastConnected
-                                ? `上次连接：${new Date(conn.lastConnected).toLocaleDateString()}`
-                                : undefined
-                            }
+                            title={connectionRowTitle(conn)}
                           >
                             <StatusDot status={statusByConfig.get(conn.id) ?? 'disconnected'} />
                             <span className="min-w-0 truncate text-body text-fg">{conn.name}</span>

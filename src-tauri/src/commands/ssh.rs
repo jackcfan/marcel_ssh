@@ -2,7 +2,9 @@ use tauri::{AppHandle, State};
 
 use crate::command_exec::{CancelReason, CommandSource, CommandTicket, SubmitOutcome};
 use crate::config::connections::SavedConnection;
+use crate::config::env_vars;
 use crate::config::keychain::{self, SecretSlot};
+use crate::config::settings::AppSettings;
 use crate::emit_event;
 use crate::error::AppError;
 use crate::ssh::auth::{AuthMethod, JumpConfig, OtpCredential};
@@ -41,6 +43,7 @@ pub(crate) fn build_jump_config(
     saved: &SavedConnection,
     connection_id: &str,
     target_auth: &AuthMethod,
+    settings: &AppSettings,
 ) -> Result<Option<JumpConfig>, AppError> {
     if !saved.use_jump {
         return Ok(None);
@@ -51,13 +54,18 @@ pub(crate) fn build_jump_config(
         .filter(|h| !h.is_empty())
         .ok_or_else(|| AppError::Config("已启用跳板机但未配置主机".into()))?
         .to_string();
-    let port = saved.jump_port.unwrap_or(22);
+    let host = env_vars::resolve(&host, settings)?;
+    let port = match &saved.jump_port {
+        Some(p) => env_vars::resolve_port(p, settings)?,
+        None => 22,
+    };
     let username = saved
         .jump_username
         .as_deref()
         .filter(|u| !u.is_empty())
         .ok_or_else(|| AppError::Config("已启用跳板机但未配置用户名".into()))?
         .to_string();
+    let username = env_vars::resolve(&username, settings)?;
 
     let method = saved.jump_auth_method.as_deref().unwrap_or("withTarget");
     let auth_method = match method {
@@ -65,6 +73,7 @@ pub(crate) fn build_jump_config(
         "Password" => {
             let password = keychain::get(&SecretSlot::JumpPassword(connection_id.to_string()))?
                 .ok_or_else(|| AppError::needs_password().for_jump())?;
+            let password = env_vars::resolve(&password, settings)?;
             AuthMethod::Password { password }
         }
         "PrivateKey" => {
@@ -75,6 +84,7 @@ pub(crate) fn build_jump_config(
                 saved.jump_key_path.as_deref(),
                 passphrase,
                 "跳板机的私钥",
+                settings,
             )
             .map_err(AppError::for_jump)?
         }
@@ -140,25 +150,34 @@ pub(crate) fn build_bastion_connection_config(
     connection_id: &str,
     otp_code: Option<String>,
     trust_new_host_key: bool,
+    settings: &AppSettings,
 ) -> Result<ConnectionConfig, AppError> {
     let host = saved
         .bastion_host
         .clone()
         .filter(|h| !h.is_empty())
         .ok_or_else(|| AppError::Config("堡垒机主机地址不能为空".into()))?;
-    let port = saved.bastion_port.unwrap_or(22);
+    let host = env_vars::resolve(&host, settings)?;
+    let port = match &saved.bastion_port {
+        Some(p) => env_vars::resolve_port(p, settings)?,
+        None => 22,
+    };
     let bastion_username = saved
         .bastion_username
         .clone()
         .filter(|u| !u.is_empty())
         .ok_or_else(|| AppError::Config("堡垒机用户名不能为空".into()))?;
+    let bastion_username = env_vars::resolve(&bastion_username, settings)?;
     let password = keychain::get(&SecretSlot::BastionPassword(connection_id.to_string()))?
         .ok_or_else(AppError::needs_password)?;
+    let password = env_vars::resolve(&password, settings)?;
     // 用户这次亲手输入的码优先于保存的种子：种子被轮换/打错时，手输一个能救回来。
     let otp = match otp_code {
         Some(code) => OtpCredential::Code { code },
         None => match keychain::get(&SecretSlot::BastionOtpSeed(connection_id.to_string()))? {
-            Some(seed) => OtpCredential::Seed { seed },
+            Some(seed) => OtpCredential::Seed {
+                seed: env_vars::resolve(&seed, settings)?,
+            },
             None => return Err(AppError::needs_otp()),
         },
     };
@@ -166,17 +185,21 @@ pub(crate) fn build_bastion_connection_config(
         .target_address
         .as_deref()
         .map(str::trim)
-        .filter(|s| !s.is_empty());
+        .filter(|s| !s.is_empty())
+        .map(|s| env_vars::resolve(s, settings))
+        .transpose()?;
     let target_account = saved
         .target_account
         .as_deref()
         .map(str::trim)
-        .filter(|s| !s.is_empty());
-    let username = compose_bastion_username(&bastion_username, target_account, target_address);
+        .filter(|s| !s.is_empty())
+        .map(|s| env_vars::resolve(s, settings))
+        .transpose()?;
+    let username = compose_bastion_username(&bastion_username, target_account.as_deref(), target_address.as_deref());
     let bastion_target = match (target_address, target_account) {
         (Some(address), Some(account)) => Some(BastionTarget {
-            host: address.to_string(),
-            username: account.to_string(),
+            host: address,
+            username: account,
         }),
         _ => None,
     };
@@ -202,6 +225,7 @@ fn build_private_key_auth(
     key_path: Option<&str>,
     passphrase: Option<String>,
     subject: &str,
+    settings: &AppSettings,
 ) -> Result<AuthMethod, AppError> {
     let key_id = key_id
         .map(str::trim)
@@ -217,6 +241,8 @@ fn build_private_key_auth(
             subject
         )));
     }
+    let key_path = key_path.map(|p| env_vars::resolve(&p, settings)).transpose()?;
+    let passphrase = passphrase.map(|p| env_vars::resolve(&p, settings)).transpose()?;
     Ok(AuthMethod::PrivateKey {
         key_id,
         key_path,
@@ -227,11 +253,15 @@ fn build_private_key_auth(
 /// 从 SavedConnection 的认证方式 + keychain 组装运行时 AuthMethod。
 /// 密码 / 私钥 passphrase 在 Rust 侧读取，绝不进 WebView。
 /// `pub(crate)`：多机操控静默拉起复用（`multi_host::spawn_connection`）。
-pub(crate) fn build_connect_auth_method(saved: &SavedConnection) -> Result<AuthMethod, AppError> {
+pub(crate) fn build_connect_auth_method(
+    saved: &SavedConnection,
+    settings: &AppSettings,
+) -> Result<AuthMethod, AppError> {
     match saved.auth_method.as_str() {
         "Password" => {
             let password = keychain::get(&SecretSlot::SshPassword(saved.id.clone()))?
                 .ok_or_else(AppError::needs_password)?;
+            let password = env_vars::resolve(&password, settings)?;
             Ok(AuthMethod::Password { password })
         }
         "PrivateKey" => {
@@ -241,6 +271,7 @@ pub(crate) fn build_connect_auth_method(saved: &SavedConnection) -> Result<AuthM
                 saved.key_path.as_deref(),
                 passphrase,
                 "私钥",
+                settings,
             )
         }
         other => Err(AppError::Config(format!("不支持的认证方式: {}", other))),
@@ -262,14 +293,27 @@ pub async fn ssh_connect(
     state: State<'_, AppState>,
     mut config: ConnectionConfig,
 ) -> Result<String, AppError> {
-    if config.jump.is_none() {
-        if let Some(ref connection_id) = config.connection_id {
-            let saved = {
-                let store = state.connection_store.read().await;
-                store.get_by_id(connection_id).cloned()
-            };
-            if let Some(saved) = saved {
-                config.jump = build_jump_config(&saved, connection_id, &config.auth_method)?;
+    if let Some(ref connection_id) = config.connection_id {
+        let saved = {
+            let store = state.connection_store.read().await;
+            store.get_by_id(connection_id).cloned()
+        };
+        if let Some(saved) = saved {
+            // 前端直连路径可能传字面 `${key}`（端口传 0 占位），这里按保存连接解析覆盖。
+            let settings = state.settings.snapshot().await;
+            config.host = env_vars::resolve(&saved.host, &settings)?;
+            config.username = env_vars::resolve(&saved.username, &settings)?;
+            config.port = env_vars::resolve_port(&saved.port, &settings)?;
+            if let AuthMethod::PrivateKey { key_path, .. } = &mut config.auth_method {
+                let resolved = key_path
+                    .as_deref()
+                    .map(|p| env_vars::resolve(p, &settings))
+                    .transpose()?;
+                *key_path = resolved;
+            }
+            if config.jump.is_none() {
+                config.jump =
+                    build_jump_config(&saved, connection_id, &config.auth_method, &settings)?;
             }
         }
     }
@@ -293,11 +337,13 @@ pub async fn ssh_connect_bastion(
             .ok_or_else(|| AppError::Config(format!("未找到连接: {}", connection_id)))?
             .clone()
     };
+    let settings = state.settings.snapshot().await;
     let config = build_bastion_connection_config(
         &saved,
         &connection_id,
         otp_code,
         trust_new_host_key.unwrap_or(false),
+        &settings,
     )?;
     state.ssh_manager.connect(config, app).await
 }
@@ -487,23 +533,13 @@ pub async fn ssh_connect_with_saved_password(
             .clone()
     };
 
-    let password = keychain::get(&SecretSlot::SshPassword(connection_id.clone()))?
-        .ok_or_else(AppError::needs_password)?;
-
-    let auth_method = AuthMethod::Password { password };
-    let jump = build_jump_config(&saved, &connection_id, &auth_method)?;
-
-    let config = ConnectionConfig {
-        host: saved.host,
-        port: saved.port,
-        username: saved.username,
-        auth_method,
-        connection_id: Some(connection_id),
-        trust_new_host_key: trust_new_host_key.unwrap_or(false),
-        jump,
-        bastion_target: None,
-    };
-
+    let settings = state.settings.snapshot().await;
+    let config = build_saved_connection_config(
+        &saved,
+        &connection_id,
+        trust_new_host_key.unwrap_or(false),
+        &settings,
+    )?;
     state.ssh_manager.connect(config, app).await
 }
 
@@ -528,26 +564,13 @@ pub async fn ssh_connect_with_saved_passphrase(
             .clone()
     };
 
-    let passphrase = keychain::get(&SecretSlot::SshKeyPassphrase(connection_id.clone()))?;
-    let auth_method = build_private_key_auth(
-        saved.key_id.as_deref(),
-        saved.key_path.as_deref(),
-        passphrase,
-        "私钥",
+    let settings = state.settings.snapshot().await;
+    let config = build_saved_connection_config(
+        &saved,
+        &connection_id,
+        trust_new_host_key.unwrap_or(false),
+        &settings,
     )?;
-    let jump = build_jump_config(&saved, &connection_id, &auth_method)?;
-
-    let config = ConnectionConfig {
-        host: saved.host,
-        port: saved.port,
-        username: saved.username,
-        auth_method,
-        connection_id: Some(connection_id),
-        trust_new_host_key: trust_new_host_key.unwrap_or(false),
-        jump,
-        bastion_target: None,
-    };
-
     state.ssh_manager.connect(config, app).await
 }
 
@@ -570,35 +593,24 @@ pub(crate) fn build_saved_connection_config(
     saved: &SavedConnection,
     connection_id: &str,
     trust_new_host_key: bool,
+    settings: &AppSettings,
 ) -> Result<ConnectionConfig, AppError> {
     if saved.connection_type.as_deref() == Some("bastion") {
-        return build_bastion_connection_config(saved, connection_id, None, trust_new_host_key);
+        return build_bastion_connection_config(
+            saved,
+            connection_id,
+            None,
+            trust_new_host_key,
+            settings,
+        );
     }
-    let auth_method = match saved.auth_method.as_str() {
-        "Password" => {
-            let password = keychain::get(&SecretSlot::SshPassword(connection_id.to_string()))?
-                .ok_or_else(AppError::needs_password)?;
-            AuthMethod::Password { password }
-        }
-        "PrivateKey" => {
-            let passphrase =
-                keychain::get(&SecretSlot::SshKeyPassphrase(connection_id.to_string()))?;
-            build_private_key_auth(
-                saved.key_id.as_deref(),
-                saved.key_path.as_deref(),
-                passphrase,
-                "私钥",
-            )?
-        }
-        other => return Err(AppError::Config(format!("不支持的认证方式: {}", other))),
-    };
-
-    let jump = build_jump_config(saved, connection_id, &auth_method)?;
+    let auth_method = build_connect_auth_method(saved, settings)?;
+    let jump = build_jump_config(saved, connection_id, &auth_method, settings)?;
 
     Ok(ConnectionConfig {
-        host: saved.host.clone(),
-        port: saved.port,
-        username: saved.username.clone(),
+        host: env_vars::resolve(&saved.host, settings)?,
+        port: env_vars::resolve_port(&saved.port, settings)?,
+        username: env_vars::resolve(&saved.username, settings)?,
         auth_method,
         connection_id: Some(connection_id.to_string()),
         trust_new_host_key,
@@ -627,8 +639,13 @@ pub async fn ssh_reconnect(
             .clone()
     };
 
-    let config =
-        build_saved_connection_config(&saved, &connection_id, trust_new_host_key.unwrap_or(false))?;
+    let settings = state.settings.snapshot().await;
+    let config = build_saved_connection_config(
+        &saved,
+        &connection_id,
+        trust_new_host_key.unwrap_or(false),
+        &settings,
+    )?;
 
     state.ssh_manager.reconnect(session_id, config, app).await
 }
@@ -662,5 +679,104 @@ mod tests {
             compose_bastion_username("gang.wu", Some("  "), Some("  ")),
             "gang.wu"
         );
+    }
+
+    fn saved_conn() -> SavedConnection {
+        SavedConnection {
+            id: "c1".into(),
+            name: "n".into(),
+            host: "h".into(),
+            port: crate::config::connections::PortSpec::Number(22),
+            username: "u".into(),
+            auth_method: "Password".into(),
+            key_path: None,
+            key_id: None,
+            group: None,
+            last_connected: None,
+            use_jump: false,
+            jump_host: None,
+            jump_port: None,
+            jump_username: None,
+            jump_auth_method: None,
+            jump_key_path: None,
+            jump_key_id: None,
+            remote_platform: None,
+            connection_type: None,
+            bastion_host: None,
+            bastion_port: None,
+            bastion_username: None,
+            target_address: None,
+            target_account: None,
+            tags: vec![],
+        }
+    }
+
+    fn env_settings() -> AppSettings {
+        use crate::config::settings::EnvironmentVariable;
+        AppSettings {
+            environment_variables: vec![
+                EnvironmentVariable {
+                    key: "db_host".into(),
+                    encrypted: false,
+                    value: Some("1.2.3.4".into()),
+                    remark: None,
+                },
+                EnvironmentVariable {
+                    key: "db_user".into(),
+                    encrypted: false,
+                    value: Some("root".into()),
+                    remark: None,
+                },
+                EnvironmentVariable {
+                    key: "db_port".into(),
+                    encrypted: false,
+                    value: Some("2222".into()),
+                    remark: None,
+                },
+            ],
+            ..AppSettings::default()
+        }
+    }
+
+    #[test]
+    fn build_jump_config_resolves_host_and_username() {
+        let mut saved = saved_conn();
+        saved.use_jump = true;
+        saved.jump_host = Some("${db_host}".into());
+        saved.jump_username = Some("${db_user}".into());
+        saved.jump_auth_method = Some("withTarget".into());
+        let target_auth = AuthMethod::Password {
+            password: "pw".into(),
+        };
+        let settings = env_settings();
+
+        let jump = build_jump_config(&saved, "c1", &target_auth, &settings)
+            .unwrap()
+            .unwrap();
+
+        assert_eq!(jump.host, "1.2.3.4");
+        assert_eq!(jump.username, "root");
+    }
+
+    #[test]
+    fn build_jump_config_resolves_port_ref() {
+        let mut saved = saved_conn();
+        saved.use_jump = true;
+        saved.jump_host = Some("${db_host}".into());
+        saved.jump_username = Some("${db_user}".into());
+        saved.jump_port = Some(crate::config::connections::PortSpec::Ref(
+            "${db_port}".into(),
+        ));
+        saved.jump_auth_method = Some("withTarget".into());
+        let target_auth = AuthMethod::Password {
+            password: "pw".into(),
+        };
+        let settings = env_settings();
+
+        let jump = build_jump_config(&saved, "c1", &target_auth, &settings)
+            .unwrap()
+            .unwrap();
+
+        assert_eq!(jump.port, 2222);
     }
 }

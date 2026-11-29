@@ -448,7 +448,7 @@ async fn answer(
                     .await
                     .get_by_id(id)
                     .is_some_and(|c| {
-                        c.host == conn.host && c.port == conn.port && c.username == conn.username
+                        c.host == conn.host && c.port.resolve().map_or(false, |p| p == conn.port) && c.username == conn.username
                     });
                 if same_target {
                     password = keychain::get(&SecretSlot::SshPassword(id.clone()))

@@ -2202,10 +2202,10 @@ pub async fn build_sync_code(
             .list()
             .await
             .into_iter()
-            .find(|(k, _)| *k == format!("{}:{}", connection.host.to_lowercase(), connection.port))
+            .find(|(k, _)| *k == format!("{}:{}", connection.host.to_lowercase(), connection.port.resolve().unwrap_or(22)))
             .map(|(_, entry)| HostKeyBundle {
                 host: connection.host.clone(),
-                port: connection.port,
+                port: connection.port.resolve().unwrap_or(22),
                 entry,
             });
         let bundle = SftpBundle {
@@ -2242,7 +2242,7 @@ mod tests {
             id: "c1".into(),
             name: "服务器".into(),
             host: "example.com".into(),
-            port: 22,
+            port: 22.into(),
             username: "root".into(),
             auth_method: auth.into(),
             key_path: None,
@@ -2263,6 +2263,7 @@ mod tests {
             bastion_username: None,
             target_address: None,
             target_account: None,
+            tags: vec![],
         }
     }
 

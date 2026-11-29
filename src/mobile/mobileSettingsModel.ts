@@ -28,8 +28,13 @@ export type MobileSettingsCategoryId = SettingsPageId;
 
 export type MobileSettingsCategory = SettingsPage;
 
+/** 桌面端专属、手机暂不提供的页（本期「环境变量」只做桌面端）。 */
+const DESKTOP_ONLY_CATEGORIES: ReadonlySet<SettingsPageId> = new Set([
+  'environment',
+]);
+
 export const MOBILE_SETTINGS_CATEGORIES: readonly MobileSettingsCategory[] =
-  SETTINGS_PAGES;
+  SETTINGS_PAGES.filter((p) => !DESKTOP_ONLY_CATEGORIES.has(p.id));
 
 export function getMobileSettingsCategory(
   id: string,

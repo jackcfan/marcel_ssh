@@ -154,6 +154,7 @@ const DEFAULT_SETTINGS: AppSettings = {
   disabledPlugins: [],
   authorizedCapabilities: {},
   disableAllInjections: false,
+  environmentVariables: [],
 };
 
 interface SettingsState {
@@ -296,6 +297,7 @@ function hydrateSettings(fromDisk: AppSettings): AppSettings {
     // 更新方式三态：旧后端/旧配置没有该字段时按旧的 autoUpdate 推导，
     // 保持用户现状（旧语义下 autoUpdate=false = 仅提醒），不清空也不报错。
     updateMode: normalizeUpdateMode(fromDisk),
+    environmentVariables: fromDisk.environmentVariables ?? [],
   };
 }
 

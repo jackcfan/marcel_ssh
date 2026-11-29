@@ -25,6 +25,7 @@ connections	connections / * / lastConnected	local
 connections	connections / * / name	shared
 connections	connections / * / port	shared
 connections	connections / * / remotePlatform	shared
+connections	connections / * / tags	shared
 connections	connections / * / targetAccount	shared
 connections	connections / * / targetAddress	shared
 connections	connections / * / useJump	shared
@@ -73,6 +74,7 @@ settings	customRiskRules / * / name	shared
 settings	defaultAgentMode	shared
 settings	disableAllInjections	local
 settings	disabledPlugins	local
+settings	environmentVariables	shared
 settings	experimentalSettings / disabledTools	shared
 settings	experimentalSettings / enabledTools	shared
 settings	experimentalSettings / multiHostConnectionIds	shared
@@ -111,6 +113,7 @@ settings	llmRegistry / channels / * / models / * / modelName	shared
 settings	llmRegistry / channels / * / models / * / name	shared
 settings	llmRegistry / channels / * / name	shared
 settings	llmRegistry / version	shared
+settings	mcpPermissionMode	shared
 settings	memorySettings / autoReflect	shared
 settings	memorySettings / enabled	shared
 settings	mobileBackgroundSettings / keepAlive	local

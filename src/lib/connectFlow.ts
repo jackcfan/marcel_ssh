@@ -1,6 +1,6 @@
 import { asHostKeyMismatch, parseAppError } from '@/lib/errors';
 import { recoverConnectionAuth, type ConnectionCredential, type CredentialPrompt } from './connectionAuth';
-import { formatConnLabel } from '@/lib/privacy';
+import { formatConnLabel, portNumber } from '@/lib/privacy';
 import {
   isPassphraseProblem,
   isPasswordRejected,
@@ -167,7 +167,7 @@ export function createConnectFlow(deps: ConnectFlowDeps) {
     }
     const config: ConnectionConfig = {
       host: conn.host,
-      port: conn.port,
+      port: portNumber(conn.port),
       username: conn.username,
       authMethod,
       connectionId: conn.id,
@@ -489,7 +489,7 @@ export function createConnectFlow(deps: ConnectFlowDeps) {
         await beforeSessionConnect();
         const config: ConnectionConfig = {
           host: connection.host,
-          port: connection.port,
+          port: portNumber(connection.port),
           username: connection.username,
           authMethod: {
             type: 'PrivateKey',

@@ -870,3 +870,68 @@ async fn a_file_where_a_directory_is_needed_gets_a_clear_error() {
         "{err}"
     );
 }
+
+#[tokio::test]
+async fn saved_connection_connector_resolves_env_vars_from_real_settings() {
+    use crate::config::connections::{ConnectionStore, PortSpec, SavedConnection};
+    use crate::config::settings::{AppSettings, EnvironmentVariable};
+
+    let dir = tempfile::tempdir().unwrap();
+
+    let mut store = ConnectionStore::new();
+    store.add(SavedConnection {
+        id: "c1".into(),
+        name: "同步服务器".into(),
+        host: "${db_host}".into(),
+        port: PortSpec::Number(22),
+        username: "${db_user}".into(),
+        auth_method: "PrivateKey".into(),
+        key_path: Some("/home/u/.ssh/id_ed25519".into()),
+        key_id: None,
+        group: None,
+        last_connected: None,
+        use_jump: false,
+        jump_host: None,
+        jump_port: None,
+        jump_username: None,
+        jump_auth_method: None,
+        jump_key_path: None,
+        jump_key_id: None,
+        remote_platform: None,
+        connection_type: None,
+        bastion_host: None,
+        bastion_port: None,
+        bastion_username: None,
+        target_address: None,
+        target_account: None,
+        tags: vec![],
+    });
+    let connections = JsonStore::new(dir.path(), store, None);
+
+    let settings = AppSettings {
+        environment_variables: vec![
+            EnvironmentVariable {
+                key: "db_host".into(),
+                encrypted: false,
+                value: Some("1.2.3.4".into()),
+                remark: None,
+            },
+            EnvironmentVariable {
+                key: "db_user".into(),
+                encrypted: false,
+                value: Some("root".into()),
+                remark: None,
+            },
+        ],
+        ..AppSettings::default()
+    };
+    let settings_store = JsonStore::new(dir.path(), settings, None);
+
+    let connector = SavedConnectionConnector::new(SshManager::new(), connections, settings_store);
+
+    let config = connector.build_config("c1").await.unwrap();
+
+    assert_eq!(config.host, "1.2.3.4");
+    assert_eq!(config.username, "root");
+    assert_eq!(config.connection_id, None);
+}

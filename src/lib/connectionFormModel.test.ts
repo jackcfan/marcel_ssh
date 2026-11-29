@@ -3,6 +3,7 @@ import {
   buildSavedConnection,
   keyUsageCount,
   parsePortInput,
+  referencedUndefinedEnvVars,
   secretSaveFailedMessage,
   shouldResetPortOnBlur,
   validateConnectionForm,
@@ -34,6 +35,7 @@ const validValues = {
   bastionPort: 22,
   targetAddress: '',
   targetAccount: '',
+  tags: [],
 };
 
 describe('validateConnectionForm', () => {
@@ -335,6 +337,14 @@ describe('buildSavedConnection', () => {
     expect(saved.targetAddress).toBeUndefined();
     expect(saved.targetAccount).toBeUndefined();
   });
+
+  it('buildSavedConnection 把 tags 去空白、去空串后落盘', () => {
+    const saved = buildSavedConnection({
+      ...validValues,
+      tags: [' 生产 ', '', '堡垒机'],
+    });
+    expect(saved.tags).toEqual(['生产', '堡垒机']);
+  });
 });
 
 describe('keyUsageCount', () => {
@@ -400,5 +410,29 @@ describe('secretSaveFailedMessage', () => {
     const form = secretSaveFailedMessage('密钥密码', err, 'form');
     const connect = secretSaveFailedMessage('密钥密码', err, 'connect');
     expect(connect).toBe(form.replace('）。下次', '）。本次连接照常进行，但下次'));
+  });
+});
+
+describe('环境变量端口与软警告', () => {
+  it('buildSavedConnection 把 port 原样落为字符串（数字或 ${key}）', () => {
+    expect(
+      buildSavedConnection({ ...validValues, port: '${db_port}' }).port,
+    ).toBe('${db_port}');
+    expect(buildSavedConnection({ ...validValues, port: 2222 }).port).toBe(2222);
+  });
+
+  it('validateConnectionForm 对 ${key} 端口跳过数字校验', () => {
+    expect(
+      validateConnectionForm({ ...validValues, port: '${db_port}' }).port,
+    ).toBeUndefined();
+    expect(validateConnectionForm({ ...validValues, port: 0 }).port).toBe(
+      '端口必须在 1-65535 之间',
+    );
+  });
+
+  it('referencedUndefinedEnvVars 返回引用但未定义的 key', () => {
+    const envVars = [{ key: 'db_host' }];
+    const fields = ['${db_host}', '${nope}', 'plain', 22, undefined];
+    expect(referencedUndefinedEnvVars(envVars, fields)).toEqual(['nope']);
   });
 });

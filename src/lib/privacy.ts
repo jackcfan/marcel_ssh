@@ -18,14 +18,22 @@ export function maskHost(_host: string, privacyMode: boolean): string {
   return privacyMode ? MASKED_HOST : _host;
 }
 
-export function maskPort(_port: number, privacyMode: boolean): number | string {
+export function maskPort(_port: number | string, privacyMode: boolean): number | string {
   return privacyMode ? MASKED_PORT : _port;
+}
+
+/**
+ * 端口可能存的是 `${key}` 引用（连接里支持环境变量）。这里只在「前端无法解析、
+ * 需要传数字给后端」的路径兜底成 0；真正的展开由 Rust 侧按保存连接完成。
+ */
+export function portNumber(port: number | string): number {
+  return typeof port === 'number' ? port : 0;
 }
 
 /** `host[:port]` 形式。port 为 null 时只显示 host。 */
 export function formatAddress(
   host: string,
-  port: number | null,
+  port: number | string | null,
   privacyMode: boolean,
 ): string {
   if (privacyMode) {
@@ -38,7 +46,7 @@ export function formatAddress(
 export function formatConnLabel(
   username: string,
   host: string,
-  port: number,
+  port: number | string,
   privacyMode: boolean,
 ): string {
   if (privacyMode) {
@@ -49,7 +57,7 @@ export function formatConnLabel(
 
 /** 审批 / 提问交互所在会话的标签；没有 SSH 目标（本机交互、会话已断开）时显示「SSH 会话」。 */
 export function formatInteractionSessionLabel(
-  target: { username: string; host: string; port: number } | undefined,
+  target: { username: string; host: string; port: number | string } | undefined,
   privacyMode: boolean,
 ): string {
   if (!target) return 'SSH 会话';
@@ -60,7 +68,7 @@ export function formatInteractionSessionLabel(
 export function formatNameWithAddress(
   name: string,
   host: string,
-  port: number,
+  port: number | string,
   privacyMode: boolean,
 ): string {
   return `${name} (${formatAddress(host, port, privacyMode)})`;

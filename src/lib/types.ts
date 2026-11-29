@@ -237,7 +237,8 @@ export interface SavedConnection {
   id: string;
   name: string;
   host: string;
-  port: number;
+  /** 端口：纯数字，或 `${key}` 引用（连接时 Rust 侧解析）。 */
+  port: number | string;
   username: string;
   authMethod: string;
   keyPath?: string;
@@ -248,7 +249,7 @@ export interface SavedConnection {
   /** ProxyJump — missing on old data means disabled. */
   useJump?: boolean;
   jumpHost?: string;
-  jumpPort?: number;
+  jumpPort?: number | string;
   jumpUsername?: string;
   jumpAuthMethod?: JumpAuthMethod;
   jumpKeyPath?: string;
@@ -261,13 +262,15 @@ export interface SavedConnection {
   /** 堡垒机主机地址（connectionType === 'bastion' 时使用）。 */
   bastionHost?: string;
   /** 堡垒机 SSH 端口。 */
-  bastionPort?: number;
+  bastionPort?: number | string;
   /** 堡垒机登录用户名。 */
   bastionUsername?: string;
   /** 目标机地址（可选；填了则直达目标机，否则落到堡垒机菜单）。 */
   targetAddress?: string;
   /** 目标机账号（可选；与 targetAddress 成对）。 */
   targetAccount?: string;
+  /** 多个标签（列表悬停提示 + 搜索匹配用）。旧数据没有这个字段。 */
+  tags?: string[];
 }
 
 /**
@@ -1066,6 +1069,18 @@ export interface UiThemeSettings {
   zones: UiThemeZones;
 }
 
+/**
+ * 一条用户定义的环境变量：连接里可用 `${key}` 引用。
+ * `encrypted = true` 时 `value` 恒为 undefined，真实值在系统钥匙串（不随同步走）；
+ * 非加密时 `value` 明文存这里、随设置同步。
+ */
+export interface EnvironmentVariable {
+  key: string;
+  encrypted: boolean;
+  value?: string;
+  remark?: string;
+}
+
 export interface AppSettings {
   terminalColors: TerminalColors;
   fontSize: number;
@@ -1156,6 +1171,8 @@ export interface AppSettings {
   /** **旧字段（只读镜像）**：由后端从 `updateMode` 派生，只为旧版本客户端
    *  读取兼容；前端一律读写 `updateMode`。 */
   autoUpdate: boolean;
+  /** 用户定义的环境变量（连接里 `${key}` 引用）。加密项 value 为 undefined，真值在钥匙串。 */
+  environmentVariables: EnvironmentVariable[];
 }
 
 // LLM token usage — returned by the LLM provider in its API response

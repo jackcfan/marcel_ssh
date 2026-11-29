@@ -11,6 +11,7 @@ import { ConversationDisplaySection } from './ConversationDisplaySection';
 import { ConversationArchiveSection } from './ConversationArchiveSection';
 import { ModelServiceSection } from './ModelServiceSection';
 import { NotificationSection } from './NotificationSection';
+import { EnvironmentVariablesSection } from './EnvironmentVariablesSection';
 import { MemoryManageSection, MemorySection } from './MemorySection';
 import { ThemeSection } from './ThemeSection';
 import { WorkspaceLayoutSection } from './WorkspaceLayoutSection';
@@ -117,6 +118,7 @@ export function SettingsContent({ activeCategory, searchQuery }: SettingsContent
     { id: 'settings-agent-system-prompt', element: <AgentSystemPromptSection /> },
     { id: 'settings-agent-limits', element: <AgentLimitsSection /> },
     { id: 'settings-notification', element: <NotificationSection /> },
+    { id: 'settings-environment-variables', element: <EnvironmentVariablesSection /> },
     { id: 'settings-conversations', element: <ConversationArchiveSection /> },
     { id: 'settings-memory', element: <MemorySection /> },
     { id: 'settings-memory-manage', element: <MemoryManageSection /> },

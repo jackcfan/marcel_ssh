@@ -172,6 +172,8 @@ pub enum SecretSlot {
     BastionPassword(String),
     /// 某个堡垒机连接的 TOTP 种子（账号 `bastion:otp:{连接 id}`）。有它则连接时自动算 OTP。
     BastionOtpSeed(String),
+    /// 一条加密环境变量的值（账号 `env:{key}`）。设备本地（Local 档），不随跨设备同步走。
+    EnvVarValue(String),
     /// 私钥库的主密钥（账号 `keys:master`）：32 字节 AES 密钥的 base64，用来加解密
     /// `keys/` 目录里的私钥密文（见 `ssh::key_store`）。
     ///
@@ -221,6 +223,7 @@ impl SecretSlot {
             SecretSlot::SudoPassword(id) => Cow::Owned(format!("sudo:{}", id)),
             SecretSlot::BastionPassword(id) => Cow::Owned(format!("bastion:{}", id)),
             SecretSlot::BastionOtpSeed(id) => Cow::Owned(format!("bastion:otp:{}", id)),
+            SecretSlot::EnvVarValue(key) => Cow::Owned(format!("env:{}", key)),
             SecretSlot::KeyStoreMaster => Cow::Borrowed("keys:master"),
             SecretSlot::SyncDataKey => Cow::Borrowed("sync2_data_key"),
             SecretSlot::SyncRecoveryKey => Cow::Borrowed("sync2_recovery_key"),
@@ -253,8 +256,9 @@ impl SecretSlot {
             | SecretSlot::SudoPassword(_)
             | SecretSlot::BastionPassword(_)
             | SecretSlot::BastionOtpSeed(_) => SyncTier::Secret,
-            // 同步自己的密钥与旧版遗留：都只对这台设备有意义，绝不进机密同步。
-            SecretSlot::KeyStoreMaster
+            // 同步自己的密钥、加密环境变量值与旧版遗留：都只对这台设备有意义，绝不进机密同步。
+            SecretSlot::EnvVarValue(_)
+            | SecretSlot::KeyStoreMaster
             | SecretSlot::SyncDataKey
             | SecretSlot::SyncRecoveryKey
             | SecretSlot::SyncStoragePassword
@@ -286,6 +290,7 @@ impl SecretSlot {
             SecretSlot::SudoPassword(_) => "sudo 密码",
             SecretSlot::BastionPassword(_) => "堡垒机密码",
             SecretSlot::BastionOtpSeed(_) => "堡垒机 OTP 种子",
+            SecretSlot::EnvVarValue(_) => "环境变量值",
             SecretSlot::KeyStoreMaster => "私钥库主密钥",
             SecretSlot::SyncDataKey => "同步数据密钥",
             SecretSlot::SyncRecoveryKey => "同步恢复密钥",
@@ -442,6 +447,12 @@ impl SecretSlot {
                 .iter()
                 .any(|c| c == id)
                 .then(|| SecretSlot::BastionPassword(id.to_string()));
+        }
+        // 加密环境变量的值：`env:{key}`。Local 档、不随同步走；`from_account` 只在机密流里
+        // 被调用，而机密流对非 Secret 档一律跳过（见 sec.rs 的 tier 过滤），所以这里无需
+        // 校验 key 是否真实存在——认出来也只是一个会被跳过的 Local 槽位。
+        if let Some(key) = account.strip_prefix("env:") {
+            return Some(SecretSlot::EnvVarValue(key.to_string()));
         }
         // 连接密码的账号名就是连接 id 本身（没有前缀），只能靠「本机确实有这条连接」认
         if catalog.connection_ids.iter().any(|c| c == account) {
@@ -779,6 +790,7 @@ mod tests {
         v.push(SecretSlot::SudoPassword("c1".into()));
         v.push(SecretSlot::BastionPassword("c1".into()));
         v.push(SecretSlot::BastionOtpSeed("c1".into()));
+        v.push(SecretSlot::EnvVarValue("k".into()));
         v.push(SecretSlot::McpHeaders("s1".into()));
         v
     }
@@ -810,6 +822,7 @@ mod tests {
             (SecretSlot::SudoPassword("c1".into()), "sudo:c1"),
             (SecretSlot::BastionPassword("c1".into()), "bastion:c1"),
             (SecretSlot::BastionOtpSeed("c1".into()), "bastion:otp:c1"),
+            (SecretSlot::EnvVarValue("k".into()), "env:k"),
             (SecretSlot::KeyStoreMaster, "keys:master"),
             (SecretSlot::SyncDataKey, "sync2_data_key"),
             (SecretSlot::SyncRecoveryKey, "sync2_recovery_key"),
@@ -950,11 +963,20 @@ mod tests {
     }
 
     #[test]
+    fn env_var_slot_account_tier_and_name() {
+        let slot = SecretSlot::EnvVarValue("db_password".into());
+        assert_eq!(slot.account(), "env:db_password");
+        assert_eq!(slot.tier(), SyncTier::Local, "加密环境变量值不得随同步走");
+        assert_eq!(slot.describe(), "环境变量值");
+    }
+
+    #[test]
     fn every_other_slot_is_secret_tier() {
         for slot in all_samples() {
             let local = matches!(
                 slot,
-                SecretSlot::KeyStoreMaster
+                SecretSlot::EnvVarValue(_)
+                    | SecretSlot::KeyStoreMaster
                     | SecretSlot::SyncDataKey
                     | SecretSlot::SyncRecoveryKey
                     | SecretSlot::SyncStoragePassword
@@ -1037,7 +1059,8 @@ mod tests {
                 | SecretSlot::JumpKeyPassphrase(_)
                 | SecretSlot::SudoPassword(_)
                 | SecretSlot::BastionPassword(_)
-                | SecretSlot::BastionOtpSeed(_) => false,
+                | SecretSlot::BastionOtpSeed(_)
+                | SecretSlot::EnvVarValue(_) => false,
             };
             assert_eq!(
                 fixed.contains(&slot),

@@ -875,6 +875,31 @@ pub enum ConversationImagesMode {
     PrefetchAll,
 }
 
+/// 一条用户定义的环境变量：连接里可用 `${key}` 引用。
+///
+/// `encrypted = true` 时 `value` 恒为 `None`，真实值在系统钥匙串
+/// （`SecretSlot::EnvVarValue`，`Local` 档，不随跨设备同步走）；非加密时 `value`
+/// 明文存这里、随设置同步。
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase", default)]
+pub struct EnvironmentVariable {
+    pub key: String,
+    pub encrypted: bool,
+    pub value: Option<String>,
+    pub remark: Option<String>,
+}
+
+impl Default for EnvironmentVariable {
+    fn default() -> Self {
+        Self {
+            key: String::new(),
+            encrypted: false,
+            value: None,
+            remark: None,
+        }
+    }
+}
+
 /// Application-wide settings.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[serde(rename_all = "camelCase", default)]
@@ -1016,6 +1041,9 @@ pub struct AppSettings {
     /// 保持镜像一致，是为了让用户回退到旧版本时至少不会「关了更新却开始自动下载」。
     #[serde(default = "default_true")]
     pub auto_update: bool,
+    /// 用户定义的环境变量（连接里 `${key}` 引用）。加密项 value 为 None，真值在钥匙串。
+    #[serde(default)]
+    pub environment_variables: Vec<EnvironmentVariable>,
 }
 
 fn default_file_manager_path() -> String {
@@ -1100,6 +1128,7 @@ impl Default for AppSettings {
             show_mascot: true,
             update_mode: UpdateMode::Auto,
             auto_update: default_true(),
+            environment_variables: Vec::new(),
         }
     }
 }
@@ -2538,5 +2567,35 @@ mod ui_theme_tests {
         // 旧配置缺字段 → 默认值，不报错
         let legacy: AppSettings = serde_json::from_str("{\"fontSize\":14}").expect("legacy config");
         assert_eq!(legacy.ui_theme, UiThemeSettings::default());
+    }
+}
+
+#[cfg(test)]
+mod environment_variable_tests {
+    use super::*;
+
+    #[test]
+    fn environment_variables_deserialize_with_default() {
+        let s: AppSettings = serde_json::from_str("{\"fontSize\":14}").unwrap();
+        assert!(
+            s.environment_variables.is_empty(),
+            "老配置缺 environmentVariables 必须回落空数组"
+        );
+    }
+
+    #[test]
+    fn environment_variable_roundtrip() {
+        let s: AppSettings = serde_json::from_str(
+            r#"{"environmentVariables":[{"key":"db_password","encrypted":true,"remark":"库密码"},{"key":"db_host","encrypted":false,"value":"1.2.3.4"}]}"#,
+        )
+        .unwrap();
+        assert_eq!(s.environment_variables.len(), 2);
+        assert_eq!(s.environment_variables[0].key, "db_password");
+        assert!(s.environment_variables[0].encrypted);
+        assert!(
+            s.environment_variables[0].value.is_none(),
+            "加密项 value 恒为 None"
+        );
+        assert_eq!(s.environment_variables[1].value.as_deref(), Some("1.2.3.4"));
     }
 }
