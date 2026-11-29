@@ -323,6 +323,8 @@ export interface Session {
   configId?: string;
   /** 当前会话探测到的远端平台（连接成功后异步补齐）。 */
   remotePlatform?: RemotePlatform;
+  /** 用户在标签上自定义的标题；空 = 用连接名。只存内存。 */
+  title?: string;
 }
 
 export type SessionStatus = 'connecting' | 'connected' | 'disconnected' | 'error';

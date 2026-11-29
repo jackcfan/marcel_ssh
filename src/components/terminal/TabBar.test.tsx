@@ -25,19 +25,36 @@ const mocks = vi.hoisted(() => ({
   prompt: vi.fn(),
   privacy: false,
   sessions: {} as Record<string, Session>,
+  tabOrder: [] as string[],
   connections: [] as SavedConnection[],
+  setActiveSession: vi.fn(),
+  moveSession: vi.fn(),
+  renameSession: vi.fn(),
+  connect: vi.fn(),
+  connectWithSavedPassword: vi.fn(),
+  connectWithSavedPassphrase: vi.fn(),
+  connectBastion: vi.fn(),
+  hasPassword: vi.fn(),
+  onConnected: vi.fn(),
 }));
 
-vi.mock('@/lib/tauri', () => ({ savePassword: mocks.savePassword, savePassphrase: mocks.savePassphrase, saveJumpPassword: mocks.saveJumpPassword }));
+vi.mock('@/lib/tauri', () => ({ savePassword: mocks.savePassword, savePassphrase: mocks.savePassphrase, saveJumpPassword: mocks.saveJumpPassword, hasPassword: mocks.hasPassword }));
 
 vi.mock('@/stores/sessionStore', () => ({
   useSessionStore: (selector: (s: Record<string, unknown>) => unknown) =>
     selector({
       sessions: mocks.sessions,
+      tabOrder: mocks.tabOrder,
       activeSessionId: 's1',
-      setActiveSession: vi.fn(),
+      setActiveSession: mocks.setActiveSession,
       disconnect: vi.fn(),
       reconnect: mocks.reconnect,
+      moveSession: mocks.moveSession,
+      renameSession: mocks.renameSession,
+      connect: mocks.connect,
+      connectWithSavedPassword: mocks.connectWithSavedPassword,
+      connectWithSavedPassphrase: mocks.connectWithSavedPassphrase,
+      connectBastion: mocks.connectBastion,
     }),
 }));
 
@@ -52,7 +69,10 @@ vi.mock('@/stores/taskStore', () => ({
 }));
 
 vi.mock('@/hooks/useSessionLifecycle', () => ({
-  useSessionLifecycle: () => ({ onDisconnected: vi.fn() }),
+  useSessionLifecycle: () => ({
+    onDisconnected: vi.fn(),
+    onConnected: mocks.onConnected,
+  }),
 }));
 
 vi.mock('@/hooks/useHostKeyMismatch', () => ({
@@ -88,14 +108,15 @@ const FAILED_SESSION: Session = {
 };
 
 let container: HTMLDivElement;
-let root: Root;
+let root: Root | null = null;
 
 function render() {
   container = document.createElement('div');
   document.body.appendChild(container);
-  root = createRoot(container);
+  const mounted = createRoot(container);
+  root = mounted;
   act(() => {
-    root.render(<TabBar />);
+    mounted.render(<TabBar />);
   });
 }
 
@@ -117,13 +138,21 @@ beforeEach(() => {
   vi.clearAllMocks();
   mocks.privacy = false;
   mocks.sessions = { s1: FAILED_SESSION };
+  mocks.tabOrder = ['s1'];
   mocks.connections = [PW_CONN];
+  mocks.setActiveSession.mockClear();
+  mocks.hasPassword.mockResolvedValue(true);
+  mocks.connectWithSavedPassword.mockResolvedValue('session-new');
   mocks.reconnect.mockResolvedValue(undefined);
   mocks.savePassword.mockResolvedValue(undefined);
 });
 
 afterEach(() => {
-  act(() => root?.unmount());
+  if (root) {
+    const mounted = root;
+    act(() => mounted.unmount());
+    root = null;
+  }
   container?.remove();
   document.body.innerHTML = '';
 });
@@ -269,5 +298,421 @@ describe('重连：新密码没进密钥链', () => {
     const notice = document.querySelector('[role="alert"]')?.textContent ?? '';
     expect(notice).toContain('access denied');
     expect(notice).toContain('连接列表');
+  });
+});
+
+const SECOND_SESSION: Session = {
+  ...FAILED_SESSION,
+  id: 's2',
+  connectionId: 'deploy@10.0.0.2:22',
+};
+
+function tabEl(id: string): HTMLElement | null {
+  return document.querySelector(`[data-tab-id="${id}"]`);
+}
+
+describe('标签顺序与悬浮提示', () => {
+  it('按 tabOrder 渲染标签顺序', () => {
+    mocks.sessions = { s1: FAILED_SESSION, s2: SECOND_SESSION };
+    mocks.tabOrder = ['s2', 's1'];
+    render();
+
+    expect(
+      [...document.querySelectorAll('[data-tab-id]')].map((el) =>
+        el.getAttribute('data-tab-id'),
+      ),
+    ).toEqual(['s2', 's1']);
+  });
+
+  it('悬浮提示只显示标签本身，不带前缀', () => {
+    mocks.connections = [{ ...PW_CONN, tags: ['生产', '堡垒机'] }];
+    render();
+
+    expect(tabEl('s1')!.getAttribute('title')).toBe('生产、堡垒机');
+  });
+
+  it('没有标签时不挂 title', () => {
+    mocks.connections = [{ ...PW_CONN, tags: [] }];
+    render();
+
+    expect(tabEl('s1')!.getAttribute('title')).toBeNull();
+  });
+
+  it('没有已保存连接（临时 / 调试会话）时不挂 title', () => {
+    mocks.connections = [];
+    render();
+
+    expect(tabEl('s1')!.getAttribute('title')).toBeNull();
+  });
+
+  it('自定义标题原样显示，不参与同名编号', () => {
+    mocks.sessions = {
+      s1: { ...FAILED_SESSION, title: '迁移机' },
+      s2: SECOND_SESSION,
+    };
+    mocks.tabOrder = ['s1', 's2'];
+    render();
+
+    expect(tabEl('s1')!.querySelector('.truncate')?.textContent).toBe('迁移机');
+    expect(tabEl('s2')!.querySelector('.truncate')?.textContent).toBe('生产机:1');
+  });
+});
+
+function setNativeValue(input: HTMLInputElement, value: string) {
+  const setter = Object.getOwnPropertyDescriptor(
+    HTMLInputElement.prototype,
+    'value',
+  )!.set!;
+  setter.call(input, value);
+  input.dispatchEvent(new Event('input', { bubbles: true }));
+}
+
+async function openContextMenu(id = 's1') {
+  await act(async () => {
+    tabEl(id)!.dispatchEvent(
+      new MouseEvent('contextmenu', { bubbles: true, clientX: 40, clientY: 20 }),
+    );
+  });
+}
+
+function renameMenuItem(): HTMLButtonElement | null {
+  return (
+    [...document.querySelectorAll<HTMLButtonElement>('[role="menu"] button')]
+      .find((button) => button.textContent === '重命名') ?? null
+  );
+}
+
+async function clickRenameMenuItem() {
+  const item = renameMenuItem();
+  if (!item) throw new Error('找不到「重命名」菜单项');
+  await act(async () => {
+    item.click();
+  });
+  return document.querySelector<HTMLInputElement>(
+    'input[aria-label="重命名标签页"]',
+  )!;
+}
+
+async function openRenameMenu(id = 's1') {
+  await openContextMenu(id);
+  return clickRenameMenuItem();
+}
+
+describe('右键重命名', () => {
+  it('菜单只有「重命名」，点开后预填当前显示名', async () => {
+    render();
+    await openContextMenu();
+
+    expect(
+      [...document.querySelectorAll('[role="menu"] button')].map(
+        (button) => button.textContent,
+      ),
+    ).toEqual(['重命名']);
+
+    const input = await clickRenameMenuItem();
+    expect(input.value).toBe('生产机');
+    expect(mocks.setActiveSession).toHaveBeenCalledWith('s1');
+  });
+
+  it('输入框获得焦点时全选当前名称', async () => {
+    render();
+    const input = await openRenameMenu();
+    await act(async () => {
+      input.dispatchEvent(new FocusEvent('focusin', { bubbles: true }));
+    });
+
+    expect(input.selectionStart).toBe(0);
+    expect(input.selectionEnd).toBe(input.value.length);
+  });
+
+  it('Enter 提交裁剪后的标题', async () => {
+    render();
+    const input = await openRenameMenu();
+    await act(async () => {
+      setNativeValue(input, '  迁移机  ');
+    });
+    await act(async () => {
+      input.dispatchEvent(
+        new KeyboardEvent('keydown', { key: 'Enter', bubbles: true }),
+      );
+    });
+
+    expect(mocks.renameSession).toHaveBeenCalledTimes(1);
+    expect(mocks.renameSession).toHaveBeenCalledWith('s1', '迁移机');
+    expect(
+      document.querySelector('input[aria-label="重命名标签页"]'),
+    ).toBeNull();
+  });
+
+  it('Esc 取消，不提交', async () => {
+    render();
+    const input = await openRenameMenu();
+    await act(async () => {
+      setNativeValue(input, '不要保存');
+    });
+    await act(async () => {
+      input.dispatchEvent(
+        new KeyboardEvent('keydown', { key: 'Escape', bubbles: true }),
+      );
+    });
+
+    expect(mocks.renameSession).not.toHaveBeenCalled();
+    expect(
+      document.querySelector('input[aria-label="重命名标签页"]'),
+    ).toBeNull();
+  });
+
+  it('空白提交清除自定义标题', async () => {
+    render();
+    const input = await openRenameMenu();
+    await act(async () => {
+      setNativeValue(input, '   ');
+    });
+    await act(async () => {
+      input.dispatchEvent(
+        new KeyboardEvent('keydown', { key: 'Enter', bubbles: true }),
+      );
+    });
+
+    expect(mocks.renameSession).toHaveBeenCalledWith('s1', null);
+  });
+
+  it('失焦提交', async () => {
+    render();
+    const input = await openRenameMenu();
+    await act(async () => {
+      setNativeValue(input, '失焦名');
+    });
+    await act(async () => {
+      input.dispatchEvent(new FocusEvent('focusout', { bubbles: true }));
+    });
+
+    expect(mocks.renameSession).toHaveBeenCalledWith('s1', '失焦名');
+  });
+});
+
+function rect(left: number, width: number): DOMRect {
+  return {
+    left,
+    right: left + width,
+    top: 0,
+    bottom: 28,
+    width,
+    height: 28,
+    x: left,
+    y: 0,
+    toJSON: () => ({}),
+  } as DOMRect;
+}
+
+function stubTabRects() {
+  const width = 100;
+  ['s1', 's2', 's3'].forEach((id, index) => {
+    tabEl(id)!.getBoundingClientRect = () => rect(index * width, width);
+  });
+}
+
+function pointer(type: string, clientX: number) {
+  return new PointerEvent(type, { bubbles: true, button: 0, pointerId: 1, clientX });
+}
+
+const THIRD_SESSION: Session = { ...FAILED_SESSION, id: 's3' };
+
+async function renderThreeTabs() {
+  mocks.sessions = {
+    s1: FAILED_SESSION,
+    s2: SECOND_SESSION,
+    s3: THIRD_SESSION,
+  };
+  mocks.tabOrder = ['s1', 's2', 's3'];
+  render();
+  stubTabRects();
+}
+
+describe('拖拽排序', () => {
+  it('轻点只切换，不排序', async () => {
+    await renderThreeTabs();
+    await act(async () => {
+      tabEl('s1')!.dispatchEvent(pointer('pointerdown', 10));
+      window.dispatchEvent(pointer('pointermove', 12));
+      window.dispatchEvent(pointer('pointerup', 12));
+      tabEl('s1')!.click();
+    });
+
+    expect(mocks.setActiveSession).toHaveBeenCalledWith('s1');
+    expect(mocks.moveSession).not.toHaveBeenCalled();
+  });
+
+  it('重命名进行中不开始拖拽', async () => {
+    await renderThreeTabs();
+    await openRenameMenu('s1');
+    await act(async () => {
+      tabEl('s2')!.dispatchEvent(pointer('pointerdown', 110));
+      window.dispatchEvent(pointer('pointermove', 10));
+      window.dispatchEvent(pointer('pointerup', 10));
+    });
+
+    expect(mocks.moveSession).not.toHaveBeenCalled();
+  });
+
+  it('拖到最右后松手，提交到末尾', async () => {
+    await renderThreeTabs();
+    await act(async () => {
+      tabEl('s1')!.dispatchEvent(pointer('pointerdown', 10));
+      window.dispatchEvent(pointer('pointermove', 260));
+      window.dispatchEvent(pointer('pointerup', 260));
+    });
+
+    expect(mocks.moveSession).toHaveBeenCalledWith('s1', null);
+  });
+
+  it('把最后一个标签拖到最前，提交到第一个之前', async () => {
+    await renderThreeTabs();
+    await act(async () => {
+      tabEl('s3')!.dispatchEvent(pointer('pointerdown', 210));
+      window.dispatchEvent(pointer('pointermove', 10));
+      window.dispatchEvent(pointer('pointerup', 10));
+    });
+
+    expect(mocks.moveSession).toHaveBeenCalledWith('s3', 's1');
+  });
+
+  it('拖拽后补发的 click 被吞掉，不切换标签', async () => {
+    await renderThreeTabs();
+    await act(async () => {
+      tabEl('s1')!.dispatchEvent(pointer('pointerdown', 10));
+      window.dispatchEvent(pointer('pointermove', 260));
+      window.dispatchEvent(pointer('pointerup', 260));
+      tabEl('s1')!.click();
+    });
+
+    expect(mocks.moveSession).toHaveBeenCalledWith('s1', null);
+    expect(mocks.setActiveSession).not.toHaveBeenCalled();
+  });
+
+  it('窗口失焦时取消拖拽，之后松手也不提交', async () => {
+    await renderThreeTabs();
+    await act(async () => {
+      tabEl('s1')!.dispatchEvent(pointer('pointerdown', 10));
+      window.dispatchEvent(pointer('pointermove', 260));
+      window.dispatchEvent(new Event('blur'));
+    });
+
+    await act(async () => {
+      window.dispatchEvent(pointer('pointerup', 260));
+    });
+
+    expect(mocks.moveSession).not.toHaveBeenCalled();
+    expect(document.body.style.userSelect).toBe('');
+  });
+
+  it('拖拽中卸载标签栏会清理监听，松手不再提交', async () => {
+    await renderThreeTabs();
+    await act(async () => {
+      tabEl('s1')!.dispatchEvent(pointer('pointerdown', 10));
+      window.dispatchEvent(pointer('pointermove', 260));
+    });
+
+    await act(async () => {
+      const mounted = root!;
+      root = null;
+      mounted.unmount();
+    });
+
+    await act(async () => {
+      window.dispatchEvent(pointer('pointerup', 260));
+    });
+
+    expect(mocks.moveSession).not.toHaveBeenCalled();
+    expect(document.body.style.userSelect).toBe('');
+  });
+});
+
+const CONNECTED_SESSION: Session = { ...FAILED_SESSION, status: 'connected' };
+
+function dblclick(el: Element) {
+  el.dispatchEvent(new MouseEvent('dblclick', { bubbles: true }));
+}
+
+describe('双击复制连接', () => {
+  it('双击已连接的保存连接，按保存配置再开一条会话', async () => {
+    mocks.sessions = { s1: CONNECTED_SESSION };
+    render();
+
+    await act(async () => {
+      dblclick(tabEl('s1')!);
+    });
+    await act(async () => {});
+
+    expect(mocks.hasPassword).toHaveBeenCalledWith('c1');
+    expect(mocks.connectWithSavedPassword).toHaveBeenCalledWith(
+      'c1',
+      'root@10.0.0.1:22',
+    );
+    expect(mocks.onConnected).toHaveBeenCalledWith('c1', 'session-new');
+  });
+
+  it('双击临时连接不动作', async () => {
+    mocks.sessions = { s1: { ...CONNECTED_SESSION, configId: undefined } };
+    render();
+
+    await act(async () => {
+      dblclick(tabEl('s1')!);
+    });
+
+    expect(mocks.connectWithSavedPassword).not.toHaveBeenCalled();
+  });
+
+  it('双击未连接的标签不动作', async () => {
+    render();
+
+    await act(async () => {
+      dblclick(tabEl('s1')!);
+    });
+
+    expect(mocks.connectWithSavedPassword).not.toHaveBeenCalled();
+  });
+
+  it('双击关闭按钮或重命名输入框不触发', async () => {
+    mocks.sessions = { s1: CONNECTED_SESSION };
+    render();
+
+    const close = tabEl('s1')!.querySelector('button[title="关闭会话"]')!;
+    await act(async () => {
+      dblclick(close);
+    });
+    expect(mocks.connectWithSavedPassword).not.toHaveBeenCalled();
+
+    const input = await openRenameMenu('s1');
+    await act(async () => {
+      dblclick(input);
+    });
+    expect(mocks.connectWithSavedPassword).not.toHaveBeenCalled();
+  });
+
+  it('拖拽刚结束的合成双击不发起连接', async () => {
+    mocks.sessions = { s1: CONNECTED_SESSION };
+    render();
+    tabEl('s1')!.getBoundingClientRect = () => rect(0, 100);
+
+    await act(async () => {
+      tabEl('s1')!.dispatchEvent(pointer('pointerdown', 10));
+      window.dispatchEvent(pointer('pointermove', 60));
+      window.dispatchEvent(pointer('pointerup', 60));
+      dblclick(tabEl('s1')!);
+    });
+
+    expect(mocks.connectWithSavedPassword).not.toHaveBeenCalled();
+  });
+});
+
+describe('标签标题不可选中', () => {
+  it('标签禁用文本选择，重命名输入框恢复可选', async () => {
+    render();
+
+    expect(tabEl('s1')!.className).toContain('select-none');
+
+    const input = await openRenameMenu('s1');
+    expect(input.className).toContain('select-text');
   });
 });

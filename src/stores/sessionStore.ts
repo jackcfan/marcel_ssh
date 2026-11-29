@@ -4,6 +4,7 @@ import type { Session, ConnectionConfig, RemotePlatform } from "@/lib/types";
 import * as tauri from "@/lib/tauri";
 import { getErrorMessage } from "@/lib/errors";
 import { formatConnLabel } from "@/lib/privacy";
+import { orderedSessions } from "@/lib/sessionOrder";
 import { DEBUG_SERVER_ID, isDebugConnection, isDebugSession } from "@/lib/debugServer";
 import { useSettingsStore } from "./settingsStore";
 import { useConnectionStore } from "./connectionStore";
@@ -12,6 +13,8 @@ import { terminalInstanceManager } from "@/components/terminal/TerminalInstanceM
 interface SessionState {
   sessions: Record<string, Session>;
   activeSessionId: string | null;
+  /** 标签栏顺序（只存内存）。渲染前用 orderedSessions 过滤失效项。 */
+  tabOrder: string[];
 
   connectDebugServer: () => string;
   connect: (config: ConnectionConfig) => Promise<string>;
@@ -34,6 +37,8 @@ interface SessionState {
   reconnect: (sessionId: string, trustNewHostKey?: boolean) => Promise<void>;
   disconnect: (sessionId: string) => Promise<void>;
   setActiveSession: (sessionId: string | null) => void;
+  moveSession: (dragId: string, beforeId: string | null) => void;
+  renameSession: (sessionId: string, title: string | null) => void;
   getActiveSession: () => Session | null;
   updateSessionStatus: (
     sessionId: string,
@@ -113,6 +118,7 @@ function identifyRemotePlatform(
 export const useSessionStore = create<SessionState>((set, get) => ({
   sessions: {},
   activeSessionId: null,
+  tabOrder: [],
 
   connectDebugServer: () => {
     const existing = Object.values(get().sessions).find((session) =>
@@ -134,6 +140,7 @@ export const useSessionStore = create<SessionState>((set, get) => ({
     set((state) => ({
       sessions: { ...state.sessions, [sessionId]: session },
       activeSessionId: sessionId,
+      tabOrder: [...state.tabOrder, sessionId],
     }));
     return sessionId;
   },
@@ -160,6 +167,9 @@ export const useSessionStore = create<SessionState>((set, get) => ({
     set((state) => ({
       sessions: { ...state.sessions, [tempId]: session },
       activeSessionId: tempId,
+      tabOrder: state.tabOrder.includes(tempId)
+        ? state.tabOrder
+        : [...state.tabOrder, tempId],
     }));
 
     try {
@@ -173,7 +183,13 @@ export const useSessionStore = create<SessionState>((set, get) => ({
           id: sessionId,
           status: "connected",
         };
-        return { sessions: updated, activeSessionId: sessionId };
+        return {
+          sessions: updated,
+          activeSessionId: sessionId,
+          tabOrder: state.tabOrder.map((id) =>
+            id === tempId ? sessionId : id,
+          ),
+        };
       });
       await attachSessionStatusListener(sessionId);
       await reconcileSessionSnapshot(sessionId);
@@ -211,6 +227,9 @@ export const useSessionStore = create<SessionState>((set, get) => ({
     set((state) => ({
       sessions: { ...state.sessions, [tempId]: session },
       activeSessionId: tempId,
+      tabOrder: state.tabOrder.includes(tempId)
+        ? state.tabOrder
+        : [...state.tabOrder, tempId],
     }));
 
     try {
@@ -227,7 +246,13 @@ export const useSessionStore = create<SessionState>((set, get) => ({
           id: sessionId,
           status: "connected",
         };
-        return { sessions: updated, activeSessionId: sessionId };
+        return {
+          sessions: updated,
+          activeSessionId: sessionId,
+          tabOrder: state.tabOrder.map((id) =>
+            id === tempId ? sessionId : id,
+          ),
+        };
       });
       await attachSessionStatusListener(sessionId);
       await reconcileSessionSnapshot(sessionId);
@@ -265,6 +290,9 @@ export const useSessionStore = create<SessionState>((set, get) => ({
     set((state) => ({
       sessions: { ...state.sessions, [tempId]: session },
       activeSessionId: tempId,
+      tabOrder: state.tabOrder.includes(tempId)
+        ? state.tabOrder
+        : [...state.tabOrder, tempId],
     }));
 
     try {
@@ -281,7 +309,13 @@ export const useSessionStore = create<SessionState>((set, get) => ({
           id: sessionId,
           status: "connected",
         };
-        return { sessions: updated, activeSessionId: sessionId };
+        return {
+          sessions: updated,
+          activeSessionId: sessionId,
+          tabOrder: state.tabOrder.map((id) =>
+            id === tempId ? sessionId : id,
+          ),
+        };
       });
       await attachSessionStatusListener(sessionId);
       await reconcileSessionSnapshot(sessionId);
@@ -320,6 +354,9 @@ export const useSessionStore = create<SessionState>((set, get) => ({
     set((state) => ({
       sessions: { ...state.sessions, [tempId]: session },
       activeSessionId: tempId,
+      tabOrder: state.tabOrder.includes(tempId)
+        ? state.tabOrder
+        : [...state.tabOrder, tempId],
     }));
 
     try {
@@ -337,7 +374,13 @@ export const useSessionStore = create<SessionState>((set, get) => ({
           id: sessionId,
           status: "connected",
         };
-        return { sessions: updated, activeSessionId: sessionId };
+        return {
+          sessions: updated,
+          activeSessionId: sessionId,
+          tabOrder: state.tabOrder.map((id) =>
+            id === tempId ? sessionId : id,
+          ),
+        };
       });
       await attachSessionStatusListener(sessionId);
       await reconcileSessionSnapshot(sessionId);
@@ -443,7 +486,11 @@ export const useSessionStore = create<SessionState>((set, get) => ({
         state.activeSessionId === sessionId
           ? (remainingIds[remainingIds.length - 1] ?? null)
           : state.activeSessionId;
-      return { sessions: updated, activeSessionId: nextActiveId };
+      return {
+        sessions: updated,
+        activeSessionId: nextActiveId,
+        tabOrder: state.tabOrder.filter((id) => id !== sessionId),
+      };
     });
     if (isDebugSession(sessionId)) return;
     tauri.forgetRemoteOs(sessionId);
@@ -456,6 +503,39 @@ export const useSessionStore = create<SessionState>((set, get) => ({
 
   setActiveSession: (sessionId: string | null) => {
     set({ activeSessionId: sessionId });
+  },
+
+  moveSession: (dragId: string, beforeId: string | null) => {
+    set((state) => {
+      const order = orderedSessions(state.sessions, state.tabOrder).map(
+        (session) => session.id,
+      );
+      if (!order.includes(dragId) || beforeId === dragId) return state;
+
+      const next = order.filter((id) => id !== dragId);
+      if (beforeId) {
+        const index = next.indexOf(beforeId);
+        if (index === -1) return state;
+        next.splice(index, 0, dragId);
+      } else {
+        next.push(dragId);
+      }
+      return { tabOrder: next };
+    });
+  },
+
+  renameSession: (sessionId: string, title: string | null) => {
+    set((state) => {
+      const session = state.sessions[sessionId];
+      if (!session) return state;
+
+      const next = { ...session };
+      const trimmed = title?.trim();
+      if (trimmed) next.title = trimmed;
+      else delete next.title;
+
+      return { sessions: { ...state.sessions, [sessionId]: next } };
+    });
   },
 
   getActiveSession: () => {

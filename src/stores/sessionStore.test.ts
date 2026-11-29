@@ -12,7 +12,7 @@ vi.mock('@/components/terminal/TerminalInstanceManager', () => ({
 import { useSessionStore } from '@/stores/sessionStore';
 import { terminalInstanceManager } from '@/components/terminal/TerminalInstanceManager';
 import * as tauri from '@/lib/tauri';
-import type { ConnectionConfig } from '@/lib/types';
+import type { ConnectionConfig, Session } from '@/lib/types';
 
 const { sshConnect, connectWithSavedPassword, connectWithSavedPassphrase } =
   vi.hoisted(() => ({
@@ -45,12 +45,21 @@ function makeConfig(): ConnectionConfig {
   };
 }
 
+function deferred<T>() {
+  let resolve!: (value: T) => void;
+  const promise = new Promise<T>((res) => {
+    resolve = res;
+  });
+  return { promise, resolve };
+}
+
 describe('sessionStore', () => {
   beforeEach(() => {
     vi.clearAllMocks();
     useSessionStore.setState({
       sessions: {},
       activeSessionId: null,
+      tabOrder: [],
     });
   });
 
@@ -208,5 +217,141 @@ describe('sessionStore', () => {
       expect(activeSessionId).toBe('session-real');
       expect(sessions['session-real'].status).toBe('connected');
     });
+  });
+});
+
+describe('tabOrder 维护', () => {
+  beforeEach(() => {
+    vi.clearAllMocks();
+    useSessionStore.setState({
+      sessions: {},
+      activeSessionId: null,
+      tabOrder: [],
+    });
+  });
+
+  it('新会话追加到末尾', async () => {
+    sshConnect.mockResolvedValueOnce('session-a');
+    vi.mocked(tauri.sshListSessions).mockResolvedValueOnce(['session-a']);
+
+    await useSessionStore.getState().connect({ ...makeConfig(), connectionId: 'conn-a' });
+
+    expect(useSessionStore.getState().tabOrder).toEqual(['session-a']);
+  });
+
+  it('临时 id 换成真实 id 时原地替换，不打乱位置', async () => {
+    sshConnect.mockResolvedValueOnce('session-a');
+    vi.mocked(tauri.sshListSessions).mockResolvedValueOnce(['session-a']);
+    await useSessionStore.getState().connect({ ...makeConfig(), connectionId: 'conn-a' });
+
+    const pending = deferred<string>();
+    sshConnect.mockReturnValueOnce(pending.promise);
+    const connecting = useSessionStore
+      .getState()
+      .connect({ ...makeConfig(), connectionId: 'conn-b' });
+    const tempId = useSessionStore.getState().activeSessionId!;
+
+    // 模拟用户在连接完成前把它拖到最前
+    useSessionStore.setState({ tabOrder: [tempId, 'session-a'] });
+
+    vi.mocked(tauri.sshListSessions).mockResolvedValueOnce(['session-b']);
+    pending.resolve('session-b');
+    await connecting;
+
+    expect(useSessionStore.getState().tabOrder).toEqual(['session-b', 'session-a']);
+  });
+
+  it('失败槽位被复用时 tabOrder 不重复追加', async () => {
+    sshConnect.mockRejectedValueOnce('第一次失败');
+    const config = { ...makeConfig(), connectionId: 'conn-1' };
+    await expect(useSessionStore.getState().connect(config)).rejects.toBe('第一次失败');
+    expect(useSessionStore.getState().tabOrder).toHaveLength(1);
+
+    sshConnect.mockRejectedValueOnce('第二次失败');
+    await expect(useSessionStore.getState().connect(config)).rejects.toBe('第二次失败');
+    expect(useSessionStore.getState().tabOrder).toHaveLength(1);
+  });
+
+  it('断开连接时从 tabOrder 移除', async () => {
+    sshConnect.mockResolvedValueOnce('session-a');
+    vi.mocked(tauri.sshListSessions).mockResolvedValueOnce(['session-a']);
+    await useSessionStore.getState().connect({ ...makeConfig(), connectionId: 'conn-a' });
+
+    sshConnect.mockResolvedValueOnce('session-b');
+    vi.mocked(tauri.sshListSessions).mockResolvedValueOnce(['session-b']);
+    await useSessionStore.getState().connect({ ...makeConfig(), connectionId: 'conn-b' });
+
+    await useSessionStore.getState().disconnect('session-a');
+
+    expect(useSessionStore.getState().tabOrder).toEqual(['session-b']);
+  });
+
+  it('调试会话也加入 tabOrder', () => {
+    const id = useSessionStore.getState().connectDebugServer();
+    expect(useSessionStore.getState().tabOrder).toEqual([id]);
+  });
+});
+
+const sessionOf = (id: string): Session => ({
+  id,
+  connectionId: id,
+  status: 'connected',
+  createdAt: '2026-01-01T00:00:00Z',
+});
+
+function seedOrder(ids: string[], tabOrder = ids) {
+  useSessionStore.setState({
+    sessions: Object.fromEntries(ids.map((id) => [id, sessionOf(id)])),
+    tabOrder,
+    activeSessionId: ids[0] ?? null,
+  });
+}
+
+describe('moveSession', () => {
+  it('把后面的会话往前挪', () => {
+    seedOrder(['a', 'b', 'c']);
+    useSessionStore.getState().moveSession('c', 'a');
+    expect(useSessionStore.getState().tabOrder).toEqual(['c', 'a', 'b']);
+  });
+
+  it('把前面的会话往后挪到指定标签之前', () => {
+    seedOrder(['a', 'b', 'c']);
+    useSessionStore.getState().moveSession('a', 'c');
+    expect(useSessionStore.getState().tabOrder).toEqual(['b', 'a', 'c']);
+  });
+
+  it('beforeId 为 null 时挪到末尾', () => {
+    seedOrder(['a', 'b', 'c']);
+    useSessionStore.getState().moveSession('a', null);
+    expect(useSessionStore.getState().tabOrder).toEqual(['b', 'c', 'a']);
+  });
+
+  it('tabOrder 缺项时先补齐再移动', () => {
+    seedOrder(['a', 'b'], ['b']);
+    useSessionStore.getState().moveSession('a', 'b');
+    expect(useSessionStore.getState().tabOrder).toEqual(['a', 'b']);
+  });
+
+  it('未知会话或 beforeId 等于自己时顺序不变', () => {
+    seedOrder(['a', 'b']);
+    useSessionStore.getState().moveSession('ghost', 'a');
+    expect(useSessionStore.getState().tabOrder).toEqual(['a', 'b']);
+    useSessionStore.getState().moveSession('a', 'a');
+    expect(useSessionStore.getState().tabOrder).toEqual(['a', 'b']);
+  });
+});
+
+describe('renameSession', () => {
+  it('写入 trim 后的自定义标题', () => {
+    seedOrder(['a']);
+    useSessionStore.getState().renameSession('a', '  迁移机  ');
+    expect(useSessionStore.getState().sessions.a.title).toBe('迁移机');
+  });
+
+  it('null 或空白清除自定义标题', () => {
+    seedOrder(['a']);
+    useSessionStore.getState().renameSession('a', '迁移机');
+    useSessionStore.getState().renameSession('a', '   ');
+    expect(useSessionStore.getState().sessions.a.title).toBeUndefined();
   });
 });
