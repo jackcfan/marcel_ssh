@@ -51,10 +51,10 @@ describe('buildAgentCommandEntries', () => {
     expect(entries.some((e) => e.kind === 'skill')).toBe(false);
   });
 
-  it('filters commands by english keyword', () => {
+  it('filters commands by english command', () => {
     const entries = buildAgentCommandEntries({
       modeSubmenu: false,
-      query: 'mode',
+      query: 'agent',
       skills,
       currentModeLabel: 'AGENT',
     });

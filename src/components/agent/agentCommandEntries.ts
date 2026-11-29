@@ -8,29 +8,36 @@ import type { AgentMode, Skill } from '@/lib/types';
 
 export type MenuEntry =
   | { kind: 'header'; title: string }
-  | { kind: 'command'; id: 'toggle-mode' | 'compact' | 'fork' | 'clear'; label: string; keywords: string[]; hint?: string }
+  | { kind: 'command'; id: 'toggle-mode' | 'compact' | 'fork' | 'clear'; label: string; command: string; hint?: string }
   | { kind: 'skill'; skill: Skill }
   | { kind: 'mode'; mode: (typeof AGENT_MODES)[number] };
 
-const FORK_KEYWORDS = ['fork', 'branch', '分叉', '分支', '另开', '复制会话'];
+const FORK_KEYWORDS = ['分叉', '分支', '另开', '复制会话'];
 
 export function isCommandDraft(input: string): boolean {
   return input.startsWith('/') && !/\s/.test(input);
 }
 
-function matchesCommand(label: string, keywords: string[], query: string): boolean {
+/**
+ * `/` 命令匹配：前缀匹配（而非子串），避免 `/con` 同时命中 compact 与 clear。
+ * - label：中文名按前缀匹配（「压缩」命中「压缩上下文」）
+ * - command：唯一英文命令按前缀匹配（`/comp` 命中 compact）
+ * - keywords：中文别名按前缀匹配
+ */
+function matchesCommand(label: string, command: string, keywords: string[], query: string): boolean {
   if (!query) return true;
   const q = query.toLowerCase();
   return (
-    label.toLowerCase().includes(q) ||
-    keywords.some((k) => k.toLowerCase().includes(q))
+    label.toLowerCase().startsWith(q) ||
+    command.startsWith(q) ||
+    keywords.some((k) => k.toLowerCase().startsWith(q))
   );
 }
 
 /**
  * 构建命令面板条目（分组 + 过滤）。
  * - query 为空：命令 + 全部 skill 两组
- * - query 非空：命令按 label/keywords 匹配，skill 按 name/description 匹配
+ * - query 非空：命令按 label/英文命令/中文别名做**前缀**匹配，skill 按 name/description 匹配
  * - modeSubmenu：进入三模式子菜单（无分组标题）
  */
 export function buildAgentCommandEntries(opts: {
@@ -47,38 +54,38 @@ export function buildAgentCommandEntries(opts: {
   }
   const q = query.trim().toLowerCase();
   const commandEntries: MenuEntry[] = [];
-  if (matchesCommand('切换 Agent 模式', ['mode', '模式', 'agent', 'plan', 'auto'], q)) {
+  if (matchesCommand('切换 Agent 模式', 'agent', ['模式'], q)) {
     commandEntries.push({
       kind: 'command',
       id: 'toggle-mode',
       label: '切换 Agent 模式',
-      keywords: ['mode', '模式', 'agent', 'plan', 'auto'],
+      command: 'agent',
       hint: `当前：${currentModeLabel}`,
     });
   }
-  if (matchesCommand('压缩上下文', ['compact', '压缩', 'context', '上下文'], q)) {
+  if (matchesCommand('压缩上下文', 'compact', ['压缩', '上下文'], q)) {
     commandEntries.push({
       kind: 'command',
       id: 'compact',
       label: '压缩上下文',
-      keywords: ['compact', '压缩', 'context', '上下文'],
+      command: 'compact',
     });
   }
-  if (matchesCommand('分叉会话', FORK_KEYWORDS, q)) {
+  if (matchesCommand('分叉会话', 'fork', FORK_KEYWORDS, q)) {
     commandEntries.push({
       kind: 'command',
       id: 'fork',
       label: '分叉会话',
-      keywords: FORK_KEYWORDS,
+      command: 'fork',
       hint: '复制到新会话继续，原会话不变',
     });
   }
-  if (matchesCommand('清空上下文', ['清空', 'clear', 'context', '上下文', '重置'], q)) {
+  if (matchesCommand('清空上下文', 'clear', ['清空', '上下文', '重置'], q)) {
     commandEntries.push({
       kind: 'command',
       id: 'clear',
       label: '清空上下文',
-      keywords: ['清空', 'clear', 'context', '上下文', '重置'],
+      command: 'clear',
     });
   }
   // 内置 skill 供 AI 调用，不进 `/` 插入面板；用户 skill 按手动排序展示

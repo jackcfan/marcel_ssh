@@ -265,6 +265,7 @@ const AgentCommandMenu = forwardRef<AgentCommandMenuHandle, AgentCommandMenuProp
               >
                 <span
                   className="text-read text-fg"
+                  title={`/${entry.command}`}
                 >
                   {entry.label}
                 </span>

@@ -36,7 +36,35 @@ describe('buildAgentCommandEntries', () => {
 
     it('不会被别的命令的关键字误匹配', () => {
       expect(commandIds('压缩')).toEqual(['compact']);
-      expect(commandIds('mode')).toEqual(['toggle-mode']);
+      expect(commandIds('agent')).toEqual(['toggle-mode']);
+    });
+  });
+
+  describe('英文命令与前缀匹配', () => {
+    const commandIds = (query: string) =>
+      buildAgentCommandEntries({ modeSubmenu: false, query, skills, currentModeLabel: '' }).flatMap((e) =>
+        e.kind === 'command' ? [e.id] : [],
+      );
+
+    it('每条命令只有一个英文命令，按前缀匹配', () => {
+      expect(commandIds('agent')).toEqual(['toggle-mode']);
+      expect(commandIds('compact')).toEqual(['compact']);
+      expect(commandIds('fork')).toEqual(['fork']);
+      expect(commandIds('clear')).toEqual(['clear']);
+    });
+
+    it('/con 不再误命中（旧版靠共享的 context 关键词同时命中两条命令）', () => {
+      expect(commandIds('con')).toEqual([]);
+    });
+
+    it('前缀匹配：非前缀子串不再命中', () => {
+      expect(commandIds('ompact')).toEqual([]);
+      expect(commandIds('lear')).toEqual([]);
+      expect(commandIds('ontext')).toEqual([]);
+    });
+
+    it('共同前缀 c 命中 compact 与 clear', () => {
+      expect(commandIds('c')).toEqual(['compact', 'clear']);
     });
   });
 });
