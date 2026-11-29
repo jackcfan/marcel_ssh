@@ -19,6 +19,7 @@ use tokio::sync::Mutex as TokioMutex;
 
 use crate::command_exec::{CommandExecutionManager, CommandSource, CommandTicket, SubmitOutcome};
 use crate::config::connections::{ConnectionStore, SavedConnection};
+use crate::config::settings::AppSettings;
 use crate::data::JsonStore;
 use crate::error::AppError;
 use crate::mcp_server::approval_gate::McpApprovalGate;
@@ -75,6 +76,11 @@ pub struct ExternalExecutor {
     /// 命令/文件权限闸门。`None` = 不评估（测试与无设置场景）；生产路径经
     /// [`Self::with_approval_gate`] 注入。
     approval_gate: Option<Arc<McpApprovalGate>>,
+    /// 应用设置：已保存连接装配时解析 `${key}` 环境变量（`build_connection_config`）。
+    ///
+    /// `None` = 无设置（测试 / 未注入），此时环境变量解析回落到 `AppSettings::default()`
+    /// 的空列表——历史上这就是 MCP 无头连接报「环境变量未定义」的根因。
+    settings: Option<JsonStore<AppSettings>>,
 }
 
 /// 连接信息（不含敏感数据）
@@ -87,6 +93,8 @@ pub struct ConnectionInfo {
     pub user: String,
     /// 是否是本进程内临时创建、未落盘的连接
     pub temporary: bool,
+    /// 标签列表（搜索匹配 + 展示用）
+    pub tags: Vec<String>,
 }
 
 /// 命令执行结果
@@ -106,6 +114,29 @@ pub struct TestConnectionResult {
     pub error: Option<String>,
 }
 
+/// 断开指定连接的结果。
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct DisconnectResult {
+    pub connection_id: String,
+    /// `"disconnected"`（关闭了一个活动会话）或 `"not_connected"`（本就无活动会话）。
+    pub status: String,
+}
+
+/// 把一条 `SavedConnection` 映射成对外返回的 `ConnectionInfo`（不含敏感数据）。
+///
+/// `list_connections` 与 `search_connections` 共用，避免两处重复字段映射。
+fn connection_info_from(conn: &SavedConnection, temp_ids: &[String]) -> ConnectionInfo {
+    ConnectionInfo {
+        id: conn.id.clone(),
+        name: conn.name.clone(),
+        host: conn.host.clone(),
+        port: conn.port.resolve().unwrap_or(22),
+        user: conn.username.clone(),
+        temporary: temp_ids.contains(&conn.id),
+        tags: conn.tags.clone(),
+    }
+}
+
 impl ExternalExecutor {
     pub fn new(
         connection_store: JsonStore<ConnectionStore>,
@@ -121,12 +152,22 @@ impl ExternalExecutor {
             sessions: TokioMutex::new(HashMap::new()),
             temp_auth: RwLock::new(HashMap::new()),
             approval_gate: None,
+            settings: None,
         }
     }
 
     /// 注入命令/文件权限闸门（生产路径用）。`new` 建的不带闸门，测试与无设置场景不评估。
     pub fn with_approval_gate(mut self, gate: Arc<McpApprovalGate>) -> Self {
         self.approval_gate = Some(gate);
+        self
+    }
+
+    /// 注入应用设置（生产路径用）：已保存连接装配时据此解析 `${key}` 环境变量。
+    ///
+    /// 不注入时回落到空的默认设置，连接里若引用了 `${key}` 会报「环境变量未定义」。
+    /// 与 `with_approval_gate` 一样按 `build_registry` 里「有设置才注入」的门控走。
+    pub fn with_settings(mut self, settings: JsonStore<AppSettings>) -> Self {
+        self.settings = Some(settings);
         self
     }
 
@@ -137,14 +178,25 @@ impl ExternalExecutor {
         Ok(store
             .get_all()
             .iter()
-            .map(|conn| ConnectionInfo {
-                id: conn.id.clone(),
-                name: conn.name.clone(),
-                host: conn.host.clone(),
-                port: conn.port,
-                user: conn.username.clone(),
-                temporary: temp_ids.contains(&conn.id),
+            .map(|conn| connection_info_from(conn, &temp_ids))
+            .collect())
+    }
+
+    /// 按关键词搜索连接：大小写不敏感的子串匹配 name / host / tags，行为同 GUI 连接面板的搜索框。
+    /// 空查询返回全部（空子串自然匹配一切）。
+    pub async fn search_connections(&self, query: &str) -> Result<Vec<ConnectionInfo>, AppError> {
+        let q = query.to_lowercase();
+        let temp_ids: Vec<String> = self.temp_auth.read().keys().cloned().collect();
+        let store = self.connection_store.read().await;
+        Ok(store
+            .get_all()
+            .iter()
+            .filter(|conn| {
+                conn.name.to_lowercase().contains(&q)
+                    || conn.host.to_lowercase().contains(&q)
+                    || conn.tags.iter().any(|t| t.to_lowercase().contains(&q))
             })
+            .map(|conn| connection_info_from(conn, &temp_ids))
             .collect())
     }
 
@@ -211,6 +263,16 @@ impl ExternalExecutor {
     /// 装配连接配置：临时连接用内存里的凭据，已保存的连接走共享的
     /// 「密钥链 → 配置」装配（与 `ssh_reconnect` 同一处，见
     /// [`crate::commands::ssh::build_saved_connection_config`]）。
+    ///
+    /// 已保存连接里 `${key}` 环境变量在 `build_saved_connection_config` 内按
+    /// 这里给的设置解析——所以必须是注入过的真实设置，而不是空的默认设置。
+    async fn settings_snapshot(&self) -> AppSettings {
+        match &self.settings {
+            Some(store) => store.snapshot().await,
+            None => AppSettings::default(),
+        }
+    }
+
     async fn build_connection_config(
         &self,
         connection_id: &str,
@@ -219,16 +281,18 @@ impl ExternalExecutor {
 
         let temp = self.temp_auth.read().get(connection_id).cloned();
         let Some(auth_method) = temp else {
+            let settings = self.settings_snapshot().await;
             return crate::commands::ssh::build_saved_connection_config(
                 &saved,
                 connection_id,
                 false,
+                &settings,
             );
         };
 
         Ok(ConnectionConfig {
             host: saved.host,
-            port: saved.port,
+            port: saved.port.resolve()?,
             username: saved.username,
             auth_method,
             connection_id: Some(connection_id.to_string()),
@@ -393,7 +457,7 @@ impl ExternalExecutor {
                     id: connection_id.clone(),
                     name: name.to_string(),
                     host: host.to_string(),
-                    port,
+                    port: port.into(),
                     username: username.to_string(),
                     auth_method: stored_auth_method.to_string(),
                     key_path: private_key_path.map(str::to_string),
@@ -414,6 +478,7 @@ impl ExternalExecutor {
                     bastion_username: None,
                     target_address: None,
                     target_account: None,
+                    tags: vec![],
                 });
             })
             .await;
@@ -552,20 +617,53 @@ impl ExternalExecutor {
             .await
     }
 
+    /// 断开指定连接的无头会话（幂等）。
+    ///
+    /// 连接不存在 → `connection_not_found_err`（工具层映射 1001）；
+    /// 连接在册但无活动会话 → `status = "not_connected"`（成功、不报错）。
+    pub async fn disconnect_connection(
+        &self,
+        connection_id: &str,
+    ) -> Result<DisconnectResult, AppError> {
+        if !self.connection_exists(connection_id).await {
+            return Err(connection_not_found_err(connection_id));
+        }
+        let session_id = self.sessions.lock().await.remove(connection_id);
+        let status = match session_id {
+            Some(sid) => {
+                self.ssh_manager.disconnect_headless(&sid).await;
+                "disconnected"
+            }
+            None => "not_connected",
+        };
+        Ok(DisconnectResult {
+            connection_id: connection_id.to_string(),
+            status: status.to_string(),
+        })
+    }
+
+    /// 断开本执行器建立的全部无头会话，返回关闭数量。
+    pub async fn disconnect_all_connections(&self) -> usize {
+        let session_ids: Vec<String> =
+            self.sessions.lock().await.drain().map(|(_, v)| v).collect();
+        for session_id in &session_ids {
+            self.ssh_manager.disconnect_headless(session_id).await;
+        }
+        session_ids.len()
+    }
+
     /// 收尾：关掉本执行器建立的全部无头会话。
     ///
     /// 进程退出前调用，避免留下没人认领的会话条目。
     pub async fn shutdown(&self) {
-        let session_ids: Vec<String> = self.sessions.lock().await.drain().map(|(_, v)| v).collect();
-        for session_id in session_ids {
-            self.ssh_manager.disconnect_headless(&session_id).await;
-        }
+        self.disconnect_all_connections().await;
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::config::settings::{AppSettings, EnvironmentVariable};
 
     #[test]
     fn dead_session_errors_are_classified_for_retry() {
@@ -692,5 +790,241 @@ mod tests {
             .await
             .expect_err("大写不该被接受——外部契约是小写");
         assert!(err.to_string().contains("password"));
+    }
+
+    /// 构造一个不连真实服务器的执行器 + 共享 store（seed 带 tags 的连接用）。
+    async fn test_executor() -> (ExternalExecutor, JsonStore<ConnectionStore>) {
+        let ssh = SshManager::new();
+        let dir = std::env::temp_dir().join(format!("marcel-exec-test-{}", uuid::Uuid::new_v4()));
+        let exec_mgr = Arc::new(
+            CommandExecutionManager::new(
+                ssh.clone(),
+                dir.join("jobs_temp"),
+                dir.join("ledger.jsonl"),
+            )
+            .await,
+        );
+        let store = JsonStore::new(&dir, ConnectionStore::new(), None);
+        let executor = ExternalExecutor::new(store.clone(), exec_mgr, Arc::new(ssh));
+        (executor, store)
+    }
+
+    fn saved_connection(id: &str, name: &str, host: &str, tags: Vec<String>) -> SavedConnection {
+        SavedConnection {
+            id: id.to_string(),
+            name: name.to_string(),
+            host: host.to_string(),
+            port: 22u16.into(),
+            username: "u".to_string(),
+            auth_method: "Password".to_string(),
+            key_path: None,
+            key_id: None,
+            group: None,
+            last_connected: None,
+            use_jump: false,
+            jump_host: None,
+            jump_port: None,
+            jump_username: None,
+            jump_auth_method: None,
+            jump_key_path: None,
+            jump_key_id: None,
+            remote_platform: None,
+            connection_type: None,
+            bastion_host: None,
+            bastion_port: None,
+            bastion_username: None,
+            target_address: None,
+            target_account: None,
+            tags,
+        }
+    }
+
+    #[tokio::test]
+    async fn disconnect_connection_errors_on_unknown_id() {
+        let (executor, _) = test_executor().await;
+        let err = executor.disconnect_connection("nope").await.unwrap_err();
+        assert!(err.to_string().contains(CONNECTION_NOT_FOUND_PREFIX));
+    }
+
+    #[tokio::test]
+    async fn disconnect_connection_returns_not_connected_without_session() {
+        let (executor, _) = test_executor().await;
+        let id = executor
+            .create_connection("t", "h", 22, "u", "password", Some("pw"), None, None)
+            .await
+            .unwrap();
+        let r = executor.disconnect_connection(&id).await.unwrap();
+        assert_eq!(r.status, "not_connected");
+        assert_eq!(r.connection_id, id);
+    }
+
+    #[tokio::test]
+    async fn disconnect_connection_disconnects_and_clears_cache() {
+        let (executor, _) = test_executor().await;
+        let id = executor
+            .create_connection("t", "h", 22, "u", "password", Some("pw"), None, None)
+            .await
+            .unwrap();
+        executor.register_test_session(&id, "fake-session").await;
+        let r = executor.disconnect_connection(&id).await.unwrap();
+        assert_eq!(r.status, "disconnected");
+        let again = executor.disconnect_connection(&id).await.unwrap();
+        assert_eq!(again.status, "not_connected");
+    }
+
+    #[tokio::test]
+    async fn disconnect_all_connections_returns_count() {
+        let (executor, _) = test_executor().await;
+        let id1 = executor
+            .create_connection("a", "h1", 22, "u", "password", Some("pw"), None, None)
+            .await
+            .unwrap();
+        let id2 = executor
+            .create_connection("b", "h2", 22, "u", "password", Some("pw"), None, None)
+            .await
+            .unwrap();
+        executor.register_test_session(&id1, "s1").await;
+        executor.register_test_session(&id2, "s2").await;
+        assert_eq!(executor.disconnect_all_connections().await, 2);
+        assert_eq!(executor.disconnect_all_connections().await, 0);
+    }
+
+    #[tokio::test]
+    async fn search_connections_matches_case_insensitively() {
+        let (executor, _) = test_executor().await;
+        executor
+            .create_connection("生产机", "prod.example.com", 22, "u", "password", Some("pw"), None, None)
+            .await
+            .unwrap();
+        executor
+            .create_connection("开发机", "dev.example.com", 22, "u", "password", Some("pw"), None, None)
+            .await
+            .unwrap();
+
+        let by_host = executor.search_connections("PROD").await.unwrap();
+        assert_eq!(by_host.len(), 1);
+        assert_eq!(by_host[0].host, "prod.example.com");
+
+        let by_name = executor.search_connections("生产").await.unwrap();
+        assert_eq!(by_name.len(), 1);
+        assert_eq!(by_name[0].name, "生产机");
+    }
+
+    #[tokio::test]
+    async fn search_connections_matches_tags() {
+        let (executor, store) = test_executor().await;
+        store
+            .mutate_transient(|s| {
+                s.add(saved_connection(
+                    "prod-1",
+                    "A机",
+                    "a.example.com",
+                    vec!["生产".to_string()],
+                ));
+            })
+            .await;
+
+        let hits = executor.search_connections("生产").await.unwrap();
+        assert_eq!(hits.len(), 1);
+        assert_eq!(hits[0].id, "prod-1");
+        assert!(hits[0].tags.contains(&"生产".to_string()));
+    }
+
+    #[tokio::test]
+    async fn list_connections_includes_tags() {
+        let (executor, store) = test_executor().await;
+        store
+            .mutate_transient(|s| {
+                s.add(saved_connection(
+                    "c1",
+                    "生产机",
+                    "h",
+                    vec!["生产".to_string(), "堡垒机".to_string()],
+                ));
+            })
+            .await;
+
+        let listed = executor.list_connections().await.unwrap();
+        let c = listed.iter().find(|c| c.id == "c1").unwrap();
+        assert_eq!(c.tags, vec!["生产".to_string(), "堡垒机".to_string()]);
+    }
+
+    #[tokio::test]
+    async fn search_connections_empty_query_returns_all() {
+        let (executor, _) = test_executor().await;
+        executor
+            .create_connection("a", "h1", 22, "u", "password", Some("pw"), None, None)
+            .await
+            .unwrap();
+        executor
+            .create_connection("b", "h2", 22, "u", "password", Some("pw"), None, None)
+            .await
+            .unwrap();
+        let all = executor.search_connections("").await.unwrap();
+        assert_eq!(all.len(), 2);
+    }
+
+    #[tokio::test]
+    async fn build_connection_config_resolves_env_vars_from_injected_settings() {
+        let (executor, store) = test_executor().await;
+        let dir = std::env::temp_dir().join(format!("marcel-exec-env-{}", uuid::Uuid::new_v4()));
+
+        // 设置里定义 db_host；连接用 ${db_host} 引用它。
+        let settings = AppSettings {
+            environment_variables: vec![EnvironmentVariable {
+                key: "db_host".into(),
+                encrypted: false,
+                value: Some("1.2.3.4".into()),
+                remark: None,
+            }],
+            ..AppSettings::default()
+        };
+        let executor = executor.with_settings(JsonStore::new(&dir, settings, None));
+
+        // 堡垒机连接：bastion_host 引用 ${db_host}，解析发生在读密钥链之前，
+        // 所以这条路径能断言「环境变量被解析」而不必真的准备密钥链。
+        store
+            .mutate_transient(|s| {
+                s.add(SavedConnection {
+                    id: "bastion-env".into(),
+                    name: "堡垒".into(),
+                    host: String::new(),
+                    port: 22u16.into(),
+                    username: String::new(),
+                    auth_method: "Password".into(),
+                    key_path: None,
+                    key_id: None,
+                    group: None,
+                    last_connected: None,
+                    use_jump: false,
+                    jump_host: None,
+                    jump_port: None,
+                    jump_username: None,
+                    jump_auth_method: None,
+                    jump_key_path: None,
+                    jump_key_id: None,
+                    remote_platform: None,
+                    connection_type: Some("bastion".into()),
+                    bastion_host: Some("${db_host}".into()),
+                    bastion_port: Some(7850u16.into()),
+                    bastion_username: Some("gang.wu".into()),
+                    target_address: None,
+                    target_account: None,
+                    tags: vec![],
+                });
+            })
+            .await;
+
+        let err = executor
+            .build_connection_config("bastion-env")
+            .await
+            .unwrap_err();
+        let msg = err.to_string();
+        // 关键断言：host 的环境变量已解析，随后才走到读堡垒机密码；
+        // 报「未定义」说明装配用了空默认设置（回归点）。
+        assert!(
+            !msg.contains("未定义"),
+            "环境变量应已解析，而非报未定义：{msg}"
+        );
     }
 }

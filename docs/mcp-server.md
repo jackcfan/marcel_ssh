@@ -139,19 +139,20 @@ root shell 挂在网上。真要远程用，走 SSH 隧道或 Tailscale 之类�
 
 ## 工具清单
 
-共 9 个基础工具，外加 1 个**可选**的 `agent_task`（需要 Marcel SSH 里配好 LLM 模型
+共 12 个基础工具，外加 1 个**可选**的 `agent_task`（需要 Marcel SSH 里配好 LLM 模型
 才会出现在清单里）。
 
 ### `list_connections`
 
-列出所有已保存的连接（**不含**密码、私钥等敏感字段；临时连接会带 `temporary: true`）。
+列出所有已保存的连接（**不含**密码、私钥等敏感字段；临时连接会带 `temporary: true`，
+标签在 `tags` 数组里）。
 
 ```jsonc
 // 参数：无
 // 返回：
 [
   { "id": "conn-1", "name": "生产服务器", "host": "prod.example.com",
-    "port": 22, "user": "deploy", "temporary": false }
+    "port": 22, "user": "deploy", "temporary": false, "tags": ["生产"] }
 ]
 ```
 
@@ -228,6 +229,50 @@ root shell 挂在网上。真要远程用，走 SSH 隧道或 Tailscale 之类�
 { "status": "failed", "latency_ms": 30017, "server_version": null,
   "error": "SSH error: 连接失败: connection timed out" }
 ```
+
+### `disconnect_connection`
+
+断开指定连接的无头会话（如果当前有活动会话）。
+
+| 参数 | 类型 | 必填 | 说明 |
+|------|------|------|------|
+| `connection_id` | string | ✅ | 连接 ID |
+
+```jsonc
+// 返回
+{ "connection_id": "conn-1", "status": "disconnected" }   // 有会话被关闭
+{ "connection_id": "conn-1", "status": "not_connected" }  // 本就无活动会话（幂等，不报错）
+```
+
+> 幂等：连接在册但无活动会话时返回 `not_connected`，不报错；连接不存在时返回
+> `Connection not found`（1001）。断开只关无头会话，不删除连接定义——断开后连接
+> 仍在 `list_connections` 里，下次调用该连接的工具会重新握手。
+
+### `disconnect_all_connections`
+
+断开本 MCP 进程建立的全部无头会话。
+
+```jsonc
+// 参数：无
+// 返回
+{ "disconnected": 3 }   // 本次关闭的会话数；无会话时为 0
+```
+
+### `search_connections`
+
+按关键词搜索连接（大小写不敏感，子串匹配名称、主机、标签，行为同 GUI 连接面板的搜索框）。
+
+| 参数 | 类型 | 必填 | 说明 |
+|------|------|------|------|
+| `query` | string | ✅ | 搜索关键词 |
+
+```jsonc
+// 返回：与 list_connections 相同的结构（数组）
+[ { "id": "conn-1", "name": "生产服务器", "host": "prod.example.com",
+    "port": 22, "user": "deploy", "temporary": false, "tags": ["生产"] } ]
+```
+
+> 空查询返回全部连接；无匹配返回空数组。返回不含凭据，含 `tags` 字段。
 
 ### `sftp_upload`（Android 不提供）
 

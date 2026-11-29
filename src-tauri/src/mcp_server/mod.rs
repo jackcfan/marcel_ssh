@@ -141,7 +141,7 @@ impl McpServer {
     /// 缺了它就没法执行任何命令，所以这里如实报错而不是静默给个空注册表。
     ///
     /// 有 `config_dir` 时一并接上无头 agent 任务（`agent_task` 工具）；
-    /// 没有则只有 9 个基础工具——工具清单与实际能力保持一致，
+    /// 没有则只有 12 个基础工具——工具清单与实际能力保持一致，
     /// 不会给客户端一个必然失败的入口。
     pub fn build_registry(&self) -> Result<Arc<tools::ToolRegistry>, AppError> {
         let command_exec = self.command_exec.clone().ok_or_else(|| {
@@ -155,9 +155,11 @@ impl McpServer {
         );
 
         if let Some(settings) = &self.settings {
-            executor = executor.with_approval_gate(Arc::new(approval_gate::McpApprovalGate::new(
-                settings.clone(),
-            )));
+            executor = executor
+                .with_approval_gate(Arc::new(approval_gate::McpApprovalGate::new(
+                    settings.clone(),
+                )))
+                .with_settings(settings.clone());
         }
         let executor = Arc::new(executor);
 

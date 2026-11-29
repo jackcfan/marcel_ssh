@@ -238,7 +238,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn tools_list_returns_nine_tools() {
+    async fn tools_list_returns_twelve_tools() {
         let server = test_server().await;
         let registry = server.build_registry().unwrap();
 
@@ -252,7 +252,7 @@ mod tests {
         let resp = server.handle_request(&registry, req).await;
         let result = resp.result.expect("tools/list 必须返回 result");
         let tools = result["tools"].as_array().unwrap();
-        assert_eq!(tools.len(), 9);
+        assert_eq!(tools.len(), 12);
         // 顺序稳定：list_connections 恒在首位
         assert_eq!(tools[0]["name"], "list_connections");
     }

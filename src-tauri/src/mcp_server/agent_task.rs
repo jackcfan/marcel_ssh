@@ -391,7 +391,7 @@ pub async fn build_headless_llm(config_dir: &Path) -> Result<LlmManager, AppErro
     LlmManager::new(resolved.config)
 }
 
-/// 基础工具（9 个）转成给 LLM 的工具声明，**剔除 `agent_task`**。
+/// 基础工具（12 个）转成给 LLM 的工具声明，**剔除 `agent_task`**。
 fn base_tool_definitions(registry: &ToolRegistry) -> Vec<ToolDefinition> {
     registry
         .list_tools()

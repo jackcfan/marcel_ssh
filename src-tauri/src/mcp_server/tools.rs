@@ -103,7 +103,7 @@ impl ToolRegistry {
         self.dispatch_base(name, arguments).await
     }
 
-    /// 分发 9 个 SSH/SFTP 基础工具。
+    /// 分发 12 个 SSH/SFTP 基础工具。
     ///
     /// `pub(crate)`：无头 agent 任务循环也走这里（`agent_task.rs`）——
     /// 参数校验与错误码只有这一处实现，两条路径不会跑偏。
@@ -118,6 +118,9 @@ impl ToolRegistry {
             "get_working_directory" => self.call_get_working_directory(arguments).await,
             "create_connection" => self.call_create_connection(arguments).await,
             "test_connection" => self.call_test_connection(arguments).await,
+            "disconnect_connection" => self.call_disconnect_connection(arguments).await,
+            "disconnect_all_connections" => self.call_disconnect_all_connections(arguments).await,
+            "search_connections" => self.call_search_connections(arguments).await,
             "sftp_upload" if LOCAL_FILE_TOOLS => self.call_sftp_upload(arguments).await,
             "sftp_download" if LOCAL_FILE_TOOLS => self.call_sftp_download(arguments).await,
             "sftp_list" => self.call_sftp_list(arguments).await,
@@ -134,6 +137,9 @@ impl ToolRegistry {
             Self::get_working_directory_schema(),
             Self::create_connection_schema(),
             Self::test_connection_schema(),
+            Self::disconnect_connection_schema(),
+            Self::disconnect_all_connections_schema(),
+            Self::search_connections_schema(),
         ];
         if local_files {
             tools.push(Self::sftp_upload_schema());
@@ -370,6 +376,54 @@ impl ToolRegistry {
                     }
                 },
                 "required": ["connection_id"],
+                "additionalProperties": false
+            }
+        })
+    }
+
+    fn disconnect_connection_schema() -> serde_json::Value {
+        json!({
+            "name": "disconnect_connection",
+            "description": "断开指定连接的无头会话（如果当前有活动会话）。幂等：没有活动会话时返回 status=not_connected 而不报错；断开后下次调用该连接的工具会重新握手。连接不存在时返回 1001 错误。",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "connection_id": {
+                        "type": "string",
+                        "description": "SSH 连接 ID（从 list_connections 获取）"
+                    }
+                },
+                "required": ["connection_id"],
+                "additionalProperties": false
+            }
+        })
+    }
+
+    fn disconnect_all_connections_schema() -> serde_json::Value {
+        json!({
+            "name": "disconnect_all_connections",
+            "description": "断开本 MCP 进程建立的全部无头会话。幂等，返回断开数量（无会话时为 0）。",
+            "inputSchema": {
+                "type": "object",
+                "properties": {},
+                "additionalProperties": false
+            }
+        })
+    }
+
+    fn search_connections_schema() -> serde_json::Value {
+        json!({
+            "name": "search_connections",
+            "description": "按关键词搜索已保存的连接（大小写不敏感，子串匹配 name、host、tags，行为同 GUI 连接面板的搜索框）。返回与 list_connections 相同结构的连接数组，不含凭据。",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "query": {
+                        "type": "string",
+                        "description": "搜索关键词（匹配名称、主机地址或标签）"
+                    }
+                },
+                "required": ["query"],
                 "additionalProperties": false
             }
         })
@@ -731,6 +785,57 @@ impl ToolRegistry {
 
         Ok(ToolCallResult::text(json))
     }
+
+    async fn call_disconnect_connection(
+        &self,
+        arguments: serde_json::Value,
+    ) -> Result<ToolCallResult, McpError> {
+        let connection_id = arguments
+            .get("connection_id")
+            .and_then(|v| v.as_str())
+            .ok_or_else(|| McpError::invalid_params("Missing 'connection_id'"))?;
+
+        let result = self
+            .executor
+            .disconnect_connection(connection_id)
+            .await
+            .map_err(map_app_error)?;
+
+        let json = serde_json::to_string(&result)
+            .map_err(|e| McpError::internal_error(format!("JSON serialization failed: {}", e)))?;
+        Ok(ToolCallResult::text(json))
+    }
+
+    async fn call_disconnect_all_connections(
+        &self,
+        _arguments: serde_json::Value,
+    ) -> Result<ToolCallResult, McpError> {
+        let disconnected = self.executor.disconnect_all_connections().await;
+        let response = json!({ "disconnected": disconnected });
+        let json = serde_json::to_string(&response)
+            .map_err(|e| McpError::internal_error(format!("JSON serialization failed: {}", e)))?;
+        Ok(ToolCallResult::text(json))
+    }
+
+    async fn call_search_connections(
+        &self,
+        arguments: serde_json::Value,
+    ) -> Result<ToolCallResult, McpError> {
+        let query = arguments
+            .get("query")
+            .and_then(|v| v.as_str())
+            .ok_or_else(|| McpError::invalid_params("Missing 'query'"))?;
+
+        let connections = self
+            .executor
+            .search_connections(query)
+            .await
+            .map_err(|e| McpError::internal_error(format!("Failed to search connections: {}", e)))?;
+
+        let json = serde_json::to_string(&connections)
+            .map_err(|e| McpError::internal_error(format!("JSON serialization failed: {}", e)))?;
+        Ok(ToolCallResult::text(json))
+    }
 }
 
 /// 将 AppError 映射到 McpError
@@ -841,8 +946,8 @@ mod tests {
         };
         let with = names(true);
         let without = names(false);
-        assert_eq!(with.len(), 9);
-        assert_eq!(without.len(), 7);
+        assert_eq!(with.len(), 12);
+        assert_eq!(without.len(), 10);
         for n in ["sftp_upload", "sftp_download"] {
             assert!(with.iter().any(|x| x == n));
             assert!(!without.iter().any(|x| x == n), "{} 不该出现", n);
@@ -853,10 +958,10 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn list_tools_returns_nine() {
+    async fn list_tools_returns_twelve() {
         let (registry, _, _) = test_registry().await;
         let tools = registry.list_tools();
-        assert_eq!(tools.len(), 9, "工具数量变化时同步更新 skill 文档");
+        assert_eq!(tools.len(), 12, "工具数量变化时同步更新 skill 文档");
 
         let names: Vec<&str> = tools
             .iter()
@@ -868,6 +973,9 @@ mod tests {
             "get_working_directory",
             "create_connection",
             "test_connection",
+            "disconnect_connection",
+            "disconnect_all_connections",
+            "search_connections",
             "sftp_upload",
             "sftp_download",
             "sftp_list",
@@ -1094,12 +1202,12 @@ mod tests {
     async fn agent_task_listed_only_when_runner_exists() {
         // 无 runner：不列 agent_task——列了就是给客户端一个必然失败的入口
         let base = test_registry().await.0.list_tools();
-        assert_eq!(base.len(), 9);
+        assert_eq!(base.len(), 12);
         assert!(!tool_names(&base).contains(&AGENT_TASK_TOOL.to_string()));
 
         // 有 runner：清单里必须出现，且 schema 合法
         let with_agent = test_registry_with_agent_tasks().await.list_tools();
-        assert_eq!(with_agent.len(), 10, "接上 LLM 后应变成 10 个工具");
+        assert_eq!(with_agent.len(), 13, "接上 LLM 后应变成 13 个工具");
         assert!(tool_names(&with_agent).contains(&AGENT_TASK_TOOL.to_string()));
 
         let schema = with_agent
@@ -1146,5 +1254,178 @@ mod tests {
             1,
             "前缀只能出现一次"
         );
+    }
+
+    fn tool_text(result: &ToolCallResult) -> String {
+        match &result.content[0] {
+            crate::mcp_server::protocol::ContentItem::Text { text } => text.clone(),
+        }
+    }
+
+    fn parse_json(text: &str) -> serde_json::Value {
+        serde_json::from_str(text).unwrap()
+    }
+
+    #[tokio::test]
+    async fn disconnect_connection_schema_has_required_fields() {
+        let schema = ToolRegistry::disconnect_connection_schema();
+        assert_eq!(schema["name"], "disconnect_connection");
+        let required = schema["inputSchema"]["required"].as_array().unwrap();
+        assert!(required.contains(&json!("connection_id")));
+    }
+
+    #[tokio::test]
+    async fn disconnect_all_connections_schema_takes_no_args() {
+        let schema = ToolRegistry::disconnect_all_connections_schema();
+        assert_eq!(schema["name"], "disconnect_all_connections");
+        let props = schema["inputSchema"]["properties"].as_object().unwrap();
+        assert!(props.is_empty());
+    }
+
+    #[tokio::test]
+    async fn search_connections_schema_has_required_query() {
+        let schema = ToolRegistry::search_connections_schema();
+        assert_eq!(schema["name"], "search_connections");
+        let required = schema["inputSchema"]["required"].as_array().unwrap();
+        assert!(required.contains(&json!("query")));
+    }
+
+    #[tokio::test]
+    async fn disconnect_connection_not_found_is_1001() {
+        let (registry, _, _) = test_registry().await;
+        let err = registry
+            .call_tool("disconnect_connection", json!({ "connection_id": "does-not-exist" }))
+            .await
+            .expect_err("不存在的连接必须报错");
+        assert_eq!(err.code, 1001);
+        assert_eq!(err.message, "Connection not found: does-not-exist");
+    }
+
+    #[tokio::test]
+    async fn disconnect_connection_without_session_is_not_connected() {
+        let (registry, executor, _) = test_registry().await;
+        let id = executor
+            .create_connection("t", "h", 22, "u", "password", Some("pw"), None, None)
+            .await
+            .unwrap();
+        let r = registry
+            .call_tool("disconnect_connection", json!({ "connection_id": id }))
+            .await
+            .unwrap();
+        let parsed = parse_json(&tool_text(&r));
+        assert_eq!(parsed["status"], "not_connected");
+        assert_eq!(parsed["connection_id"], id.as_str());
+    }
+
+    #[tokio::test]
+    async fn disconnect_connection_closes_cached_session_then_idempotent() {
+        let (registry, executor, _) = test_registry().await;
+        let id = executor
+            .create_connection("t", "h", 22, "u", "password", Some("pw"), None, None)
+            .await
+            .unwrap();
+        executor.register_test_session(&id, "fake-session").await;
+        let r = registry
+            .call_tool("disconnect_connection", json!({ "connection_id": id }))
+            .await
+            .unwrap();
+        assert_eq!(parse_json(&tool_text(&r))["status"], "disconnected");
+        let again = registry
+            .call_tool("disconnect_connection", json!({ "connection_id": id }))
+            .await
+            .unwrap();
+        assert_eq!(parse_json(&tool_text(&again))["status"], "not_connected");
+    }
+
+    #[tokio::test]
+    async fn disconnect_all_connections_disconnects_and_returns_count() {
+        let (registry, executor, _) = test_registry().await;
+        let id1 = executor
+            .create_connection("a", "h1", 22, "u", "password", Some("pw"), None, None)
+            .await
+            .unwrap();
+        let id2 = executor
+            .create_connection("b", "h2", 22, "u", "password", Some("pw"), None, None)
+            .await
+            .unwrap();
+        executor.register_test_session(&id1, "s1").await;
+        executor.register_test_session(&id2, "s2").await;
+        let r = registry
+            .call_tool("disconnect_all_connections", json!({}))
+            .await
+            .unwrap();
+        assert_eq!(parse_json(&tool_text(&r))["disconnected"], 2);
+        let again = registry
+            .call_tool("disconnect_all_connections", json!({}))
+            .await
+            .unwrap();
+        assert_eq!(parse_json(&tool_text(&again))["disconnected"], 0);
+    }
+
+    #[tokio::test]
+    async fn disconnect_does_not_delete_connection() {
+        let (registry, executor, _) = test_registry().await;
+        let id = executor
+            .create_connection("t", "h", 22, "u", "password", Some("pw"), None, None)
+            .await
+            .unwrap();
+        executor.register_test_session(&id, "s").await;
+        registry
+            .call_tool("disconnect_connection", json!({ "connection_id": id }))
+            .await
+            .unwrap();
+        let listed = executor.list_connections().await.unwrap();
+        assert!(listed.iter().any(|c| c.id == id && c.temporary));
+    }
+
+    #[tokio::test]
+    async fn search_connections_filters_by_keyword() {
+        let (registry, executor, _) = test_registry().await;
+        executor
+            .create_connection("生产机", "prod.example.com", 22, "u", "password", Some("pw"), None, None)
+            .await
+            .unwrap();
+        executor
+            .create_connection("开发机", "dev.example.com", 22, "u", "password", Some("pw"), None, None)
+            .await
+            .unwrap();
+        let r = registry
+            .call_tool("search_connections", json!({ "query": "PROD" }))
+            .await
+            .unwrap();
+        let list: Vec<serde_json::Value> = serde_json::from_str(&tool_text(&r)).unwrap();
+        assert_eq!(list.len(), 1);
+        assert_eq!(list[0]["host"], "prod.example.com");
+    }
+
+    #[tokio::test]
+    async fn search_connections_returns_empty_on_no_match() {
+        let (registry, executor, _) = test_registry().await;
+        executor
+            .create_connection("t", "h", 22, "u", "password", Some("pw"), None, None)
+            .await
+            .unwrap();
+        let r = registry
+            .call_tool("search_connections", json!({ "query": "不存在" }))
+            .await
+            .unwrap();
+        let list: Vec<serde_json::Value> = serde_json::from_str(&tool_text(&r)).unwrap();
+        assert!(list.is_empty());
+    }
+
+    #[tokio::test]
+    async fn search_connections_does_not_leak_credentials() {
+        let (registry, executor, _) = test_registry().await;
+        executor
+            .create_connection("secret", "h", 22, "u", "password", Some("hunter2"), None, None)
+            .await
+            .unwrap();
+        let r = registry
+            .call_tool("search_connections", json!({ "query": "secret" }))
+            .await
+            .unwrap();
+        let text = tool_text(&r);
+        assert!(!text.contains("hunter2"));
+        assert!(!text.to_lowercase().contains("password"));
     }
 }
