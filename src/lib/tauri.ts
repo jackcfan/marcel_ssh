@@ -883,6 +883,34 @@ export async function hasPassword(connectionId: string): Promise<boolean> {
   return invoke<boolean>("config_has_password", { connectionId });
 }
 
+/** 连接表单里的密码类槽位（与 Rust `config_stored_secret_shape` 的 kind 一一对应）。 */
+export type StoredSecretKind =
+  | "login_password"
+  | "passphrase"
+  | "jump_password"
+  | "jump_passphrase"
+  | "bastion_password"
+  | "bastion_otp_seed";
+
+/**
+ * 已保存凭证的形态：`none` = 没存过，`plain` = 普通值，`env` = `${变量}` 引用。
+ *
+ * 只取形态、不取内容——密码原文永远不出后端；表单靠它决定输入框回显 `********`
+ * 还是 `${********}`。
+ */
+export type StoredSecretShape = "none" | "plain" | "env";
+
+export async function storedSecretShape(
+  connectionId: string,
+  kind: StoredSecretKind,
+): Promise<StoredSecretShape> {
+  const envRef = await invoke<boolean | null>("config_stored_secret_shape", {
+    connectionId,
+    kind,
+  });
+  return envRef === null ? "none" : envRef ? "env" : "plain";
+}
+
 export async function connectWithSavedPassword(
   connectionId: string,
   trustNewHostKey = false,

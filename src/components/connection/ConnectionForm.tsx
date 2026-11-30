@@ -2,6 +2,7 @@ import { useEffect, useState } from 'react';
 import type { JumpAuthMethod, SavedConnection, StoredKeyMeta } from '@/lib/types';
 import { DEFAULT_PORT } from '@/lib/constants';
 import * as tauri from '@/lib/tauri';
+import type { StoredSecretShape } from '@/lib/tauri';
 import {
   buildSavedConnection,
   keyUsageCount,
@@ -20,8 +21,8 @@ import Input from '@/components/ui/Input';
 import Modal from '@/components/ui/Modal';
 import Select from '@/components/ui/Select';
 import Toggle from '@/components/ui/Toggle';
-import PasswordPrompt from './PasswordPrompt';
 import KeyManager from './KeyManager';
+import SecretInput from './SecretInput';
 import TagInput from './TagInput';
 
 interface Props {
@@ -56,8 +57,8 @@ export default function ConnectionForm({
   const [keyPath, setKeyPath] = useState(connection?.keyPath ?? '');
   const [keyId, setKeyId] = useState(connection?.keyId ?? '');
   const [passphrase, setPassphrase] = useState('');
-  const [hasPassphrase, setHasPassphrase] = useState(false);
-  const [passphraseDirty, setPassphraseDirty] = useState(false);
+  const [passphraseShape, setPassphraseShape] =
+    useState<StoredSecretShape>('none');
   /**
    * 登录密码：**私钥连接也能存一个**。
    *
@@ -66,8 +67,8 @@ export default function ConnectionForm({
    * 登录用户本人时才借，见 `command_exec/sudo.rs`）。
    */
   const [loginPassword, setLoginPassword] = useState('');
-  const [hasLoginPassword, setHasLoginPassword] = useState(false);
-  const [loginPasswordDirty, setLoginPasswordDirty] = useState(false);
+  const [loginPasswordShape, setLoginPasswordShape] =
+    useState<StoredSecretShape>('none');
   /** agent 执行 sudo 时用户亲手输过、已加密保存在本设备的密码（值带目标三元组）。 */
   const [hasSudoPassword, setHasSudoPassword] = useState(false);
   const [keys, setKeys] = useState<StoredKeyMeta[]>([]);
@@ -78,9 +79,6 @@ export default function ConnectionForm({
   const [tags, setTags] = useState<string[]>(connection?.tags ?? []);
   const [keepAlive, setKeepAlive] = useState(connection?.keepAlive ?? false);
   const [errors, setErrors] = useState<Record<string, string>>({});
-  const [passwordPromptOpen, setPasswordPromptOpen] = useState(false);
-  /** 「重设密码」浮层上一次保存失败的原因（浮层留在原地让用户重试）。 */
-  const [passwordSaveError, setPasswordSaveError] = useState<string | null>(null);
 
   // Jump host
   const [useJump, setUseJump] = useState(connection?.useJump ?? false);
@@ -97,9 +95,10 @@ export default function ConnectionForm({
   const [jumpKeyId, setJumpKeyId] = useState(connection?.jumpKeyId ?? '');
   const [jumpPassword, setJumpPassword] = useState('');
   const [jumpPassphrase, setJumpPassphrase] = useState('');
-  const [hasJumpPassword, setHasJumpPassword] = useState(false);
-  const [hasJumpPassphrase, setHasJumpPassphrase] = useState(false);
-  const [jumpCredDirty, setJumpCredDirty] = useState(false);
+  const [jumpPasswordShape, setJumpPasswordShape] =
+    useState<StoredSecretShape>('none');
+  const [jumpPassphraseShape, setJumpPassphraseShape] =
+    useState<StoredSecretShape>('none');
 
   // Bastion (JumpServer)
   const [connectionType, setConnectionType] = useState(connection?.connectionType ?? '');
@@ -114,7 +113,11 @@ export default function ConnectionForm({
   const [targetAddress, setTargetAddress] = useState(connection?.targetAddress ?? '');
   const [targetAccount, setTargetAccount] = useState(connection?.targetAccount ?? '');
   const [bastionPassword, setBastionPassword] = useState('');
+  const [bastionPasswordShape, setBastionPasswordShape] =
+    useState<StoredSecretShape>('none');
   const [bastionOtpSeed, setBastionOtpSeed] = useState('');
+  const [bastionOtpSeedShape, setBastionOtpSeedShape] =
+    useState<StoredSecretShape>('none');
 
   const connections = useConnectionStore((s) => s.connections);
   const environmentVariables = useSettingsStore((s) => s.settings.environmentVariables);
@@ -137,20 +140,41 @@ export default function ConnectionForm({
     };
   }, [keyManagerTarget]);
 
-  // 已保存的密钥密码 / 登录密码 / sudo 密码（编辑模式才问得出来）
+  // 已保存凭证的形态（编辑模式才问得出来）。
+  //
+  // 只问「有没有 / 是不是 `${变量}` 引用」，密码原文永远不出后端。表单据此把输入框
+  // 回显成 `********` 或 `${********}`——以前这些都直接渲染成空输入框 / 「已保存」行，
+  // 用户看不出到底录没录。sudo 密码不在表单里编辑，只取一个布尔。
   useEffect(() => {
     if (!connection?.id) return;
     let cancelled = false;
+    const id = connection.id;
     void (async () => {
       try {
-        const [passphrase, loginPassword, sudoPassword] = await Promise.all([
-          tauri.hasPassphrase(connection.id),
-          tauri.hasPassword(connection.id),
-          tauri.hasSudoPassword(connection.id),
+        const [
+          nextPassphrase,
+          nextLoginPassword,
+          nextJumpPassword,
+          nextJumpPassphrase,
+          nextBastionPassword,
+          nextBastionOtpSeed,
+          sudoPassword,
+        ] = await Promise.all([
+          tauri.storedSecretShape(id, 'passphrase'),
+          tauri.storedSecretShape(id, 'login_password'),
+          tauri.storedSecretShape(id, 'jump_password'),
+          tauri.storedSecretShape(id, 'jump_passphrase'),
+          tauri.storedSecretShape(id, 'bastion_password'),
+          tauri.storedSecretShape(id, 'bastion_otp_seed'),
+          tauri.hasSudoPassword(id),
         ]);
         if (!cancelled) {
-          setHasPassphrase(passphrase);
-          setHasLoginPassword(loginPassword);
+          setPassphraseShape(nextPassphrase);
+          setLoginPasswordShape(nextLoginPassword);
+          setJumpPasswordShape(nextJumpPassword);
+          setJumpPassphraseShape(nextJumpPassphrase);
+          setBastionPasswordShape(nextBastionPassword);
+          setBastionOtpSeedShape(nextBastionOtpSeed);
           setHasSudoPassword(sudoPassword);
         }
       } catch (err) {
@@ -161,28 +185,6 @@ export default function ConnectionForm({
       cancelled = true;
     };
   }, [connection?.id]);
-
-  useEffect(() => {
-    if (!connection?.id || !connection.useJump) return;
-    let cancelled = false;
-    (async () => {
-      try {
-        const [pw, pp] = await Promise.all([
-          tauri.hasJumpPassword(connection.id),
-          tauri.hasJumpPassphrase(connection.id),
-        ]);
-        if (!cancelled) {
-          setHasJumpPassword(pw);
-          setHasJumpPassphrase(pp);
-        }
-      } catch (err) {
-        console.warn('检查跳板机凭证失败:', err);
-      }
-    })();
-    return () => {
-      cancelled = true;
-    };
-  }, [connection?.id, connection?.useJump]);
 
   const buildSaved = (): SavedConnection =>
     buildSavedConnection({
@@ -229,7 +231,7 @@ export default function ConnectionForm({
       jumpKeyId,
       jumpKeyPath,
       jumpPassword,
-      hasJumpPassword,
+      hasJumpPassword: jumpPasswordShape !== 'none',
       connectionType,
       bastionHost,
       bastionUsername,
@@ -250,11 +252,10 @@ export default function ConnectionForm({
       if (bastionPassword) {
         await tauri.saveBastionPassword(id, bastionPassword);
       }
+      // 空 = 保持已保存的种子不动（清除走单独的「清除」入口）。不能在这里当成
+      // 「用户清空了」去删——编辑表单里种子本来就不回填明文，一保存就会误删。
       if (bastionOtpSeed.trim()) {
         await tauri.saveBastionOtpSeed(id, bastionOtpSeed.trim());
-      } else if (connection?.id) {
-        // 用户清空了种子：删掉旧条目（幂等）
-        await tauri.deleteBastionOtpSeed(id);
       }
       return;
     }
@@ -262,9 +263,10 @@ export default function ConnectionForm({
     if (authMethod === 'PrivateKey' && passphrase) {
       await tauri.savePassphrase(id, passphrase);
     }
-    // 登录密码（私钥连接下供 agent 的 sudo 自动填充用）。与密钥密码是两个账号，
-    // 千万别写串：写错账号会让 sudo 静默失效、或者让连接拿密钥密码去当登录密码。
-    if (authMethod === 'PrivateKey' && loginPassword) {
+    // 登录密码。密码认证下它就是 SSH 登录密码；私钥连接下供 agent 的 sudo 自动填充。
+    // 与密钥密码是两个账号，千万别写串：写错账号会让 sudo 静默失效、或者让连接拿
+    // 密钥密码去当登录密码。
+    if (loginPassword) {
       await tauri.savePassword(id, loginPassword);
     }
     if (!useJump) {
@@ -288,9 +290,8 @@ export default function ConnectionForm({
     if (!connection?.id) return;
     try {
       await tauri.deletePassphrase(connection.id);
-      setHasPassphrase(false);
+      setPassphraseShape('none');
       setPassphrase('');
-      setPassphraseDirty(false);
     } catch (err) {
       console.warn('清除已保存的密钥密码失败:', err);
     }
@@ -302,11 +303,22 @@ export default function ConnectionForm({
     if (!connection?.id) return;
     try {
       await tauri.deletePassword(connection.id);
-      setHasLoginPassword(false);
+      setLoginPasswordShape('none');
       setLoginPassword('');
-      setLoginPasswordDirty(false);
     } catch (err) {
       console.warn('清除已保存的登录密码失败:', err);
+    }
+  };
+
+  /** 清掉已保存的堡垒机 OTP 种子（表单里留空 = 保持不变，删除只能走这里）。 */
+  const clearBastionOtpSeed = async () => {
+    if (!connection?.id) return;
+    try {
+      await tauri.deleteBastionOtpSeed(connection.id);
+      setBastionOtpSeedShape('none');
+      setBastionOtpSeed('');
+    } catch (err) {
+      console.warn('清除已保存的 OTP 种子失败:', err);
     }
   };
 
@@ -440,58 +452,35 @@ export default function ConnectionForm({
         <label className="block text-meta font-medium text-fg-secondary mb-1">
           认证方式
         </label>
-        <div className="flex gap-2 items-center">
-          <Select
-            className="flex-1"
-            ariaLabel="认证方式"
-            value={authMethod}
-            onChange={setAuthMethod}
-            options={[
-              { value: 'Password', label: '密码' },
-              { value: 'PrivateKey', label: '私钥' },
-            ]}
-          />
-          {/* 还没存过密码才给这个入口；存过则下面有「密码：已保存 / 修改 / 清除」 */}
-          {authMethod === 'Password' && connection?.id && !hasLoginPassword && (
-            <Button
-              variant="secondary"
-              onClick={() => setPasswordPromptOpen(true)}
-              size="lg"
-              className="whitespace-nowrap"
-            >
-              重设密码
-            </Button>
-          )}
-        </div>
+        <Select
+          className="w-full"
+          ariaLabel="认证方式"
+          value={authMethod}
+          onChange={setAuthMethod}
+          options={[
+            { value: 'Password', label: '密码' },
+            { value: 'PrivateKey', label: '私钥' },
+          ]}
+        />
       </div>
 
       {/*
-        密码认证下已保存的凭证：密钥链里 account = 连接 id 的那条（登录时用的就是
-        它）。以前桌面只在私钥分支拿它当 sudo 登录密码、带「清除」，密码认证分支
-        既不写也不删——于是 PasswordPrompt 里「要清掉已保存的凭证，用连接设置里的
-        「清除」」在桌面密码认证场景指向一个不存在的控件。这里补上与移动端对称的
-        「已保存 / 修改 / 清除」。
+        密码认证的登录密码。新建时也给输入框（以前只有编辑模式才有「重设密码」，
+        新建连接根本无处录密码）；已保存时回显 `********`，一眼看得出来录没录。
       */}
-      {authMethod === 'Password' && connection?.id && hasLoginPassword && (
-        <div className="flex items-center justify-between gap-2">
-          <span className="text-body text-fg-secondary">密码：已保存</span>
-          <div className="flex gap-2">
-            <Button
-              variant="secondary"
-              size="sm"
-              onClick={() => setPasswordPromptOpen(true)}
-            >
-              修改
-            </Button>
-            <Button
-              variant="ghost"
-              size="sm"
-              onClick={() => void clearLoginPassword()}
-            >
-              清除
-            </Button>
-          </div>
-        </div>
+      {authMethod === 'Password' && (
+        <SecretInput
+          label="密码（可选）"
+          value={loginPassword}
+          onChange={setLoginPassword}
+          stored={connection?.id ? loginPasswordShape : 'none'}
+          placeholder={
+            connection?.id ? '留空则保持不变' : '留空则连接时输入'
+          }
+          onClear={
+            connection?.id ? () => void clearLoginPassword() : undefined
+          }
+        />
       )}
 
       {/* agent 跑 sudo 时用户亲手输过、且已加密保存的密码。跟登录密码是两个槽位，
@@ -563,84 +552,36 @@ export default function ConnectionForm({
             />
           )}
 
-          {hasPassphrase && !passphraseDirty && !passphrase ? (
-            <div className="flex items-center justify-between gap-2">
-              <span className="text-body text-fg-secondary">密钥密码：已保存</span>
-              <div className="flex gap-2">
-                <Button
-                  variant="secondary"
-                  size="sm"
-                  onClick={() => setPassphraseDirty(true)}
-                >
-                  修改
-                </Button>
-                <Button
-                  variant="ghost"
-                  size="sm"
-                  onClick={() => void clearPassphrase()}
-                >
-                  清除
-                </Button>
-              </div>
-            </div>
-          ) : (
-            <Input
-              label="密钥密码（可选）"
-              type="password"
-              value={passphrase}
-              onChange={(e) => {
-                setPassphrase(e.target.value);
-                setPassphraseDirty(true);
-              }}
-              placeholder={
-                connection?.id ? '留空则保持不变' : '留空则连接时输入'
-              }
-              autoComplete="new-password"
-            />
-          )}
+          <SecretInput
+            label="密钥密码（可选）"
+            value={passphrase}
+            onChange={setPassphrase}
+            stored={connection?.id ? passphraseShape : 'none'}
+            placeholder={
+              connection?.id ? '留空则保持不变' : '留空则连接时输入'
+            }
+            onClear={connection?.id ? () => void clearPassphrase() : undefined}
+          />
 
           {/* 登录密码：与 SSH 登录无关，只给 agent 执行 sudo 时用 */}
-          {hasLoginPassword && !loginPasswordDirty && !loginPassword ? (
-            <div className="flex items-center justify-between gap-2">
-              <span className="text-body text-fg-secondary">登录密码：已保存</span>
-              <div className="flex gap-2">
-                <Button
-                  variant="secondary"
-                  size="sm"
-                  onClick={() => setLoginPasswordDirty(true)}
-                >
-                  修改
-                </Button>
-                <Button
-                  variant="ghost"
-                  size="sm"
-                  onClick={() => void clearLoginPassword()}
-                >
-                  清除
-                </Button>
-              </div>
-            </div>
-          ) : (
-            <div>
-              <Input
-                label="登录密码（可选）"
-                type="password"
-                value={loginPassword}
-                onChange={(e) => {
-                  setLoginPassword(e.target.value);
-                  setLoginPasswordDirty(true);
-                }}
-                placeholder={
-                  connection?.id ? '留空则保持不变' : '留空则不自动填充'
-                }
-                autoComplete="new-password"
-              />
-              <p className="mt-1 text-meta text-fg-tertiary">
-                本连接用私钥登录，用不到这个密码。填了之后，agent 执行
-                sudo 时会自动把它填给远端（我们自己的通道没有终端，sudo 没法回来问你）。
-              </p>
-            </div>
-          )}
+          <div>
+            <SecretInput
+              label="登录密码（可选）"
+              value={loginPassword}
+              onChange={setLoginPassword}
+              stored={connection?.id ? loginPasswordShape : 'none'}
+              placeholder={
+                connection?.id ? '留空则保持不变' : '留空则不自动填充'
+              }
+              onClear={
+                connection?.id ? () => void clearLoginPassword() : undefined
+              }
+            />
+            <p className="mt-1 text-meta text-fg-tertiary">
+              本连接用私钥登录，用不到这个密码。填了之后，agent 执行
+              sudo 时会自动把它填给远端（我们自己的通道没有终端，sudo 没法回来问你）。
+            </p>
+          </div>
         </>
       )}
         </>
@@ -686,20 +627,31 @@ export default function ConnectionForm({
             error={errors.bastionUsername}
           />
 
-          <Input
+          <SecretInput
             label="堡垒机密码"
-            type="password"
             value={bastionPassword}
-            onChange={(e) => setBastionPassword(e.target.value)}
+            onChange={setBastionPassword}
+            stored={
+              connection?.id && connectionType === 'bastion'
+                ? bastionPasswordShape
+                : 'none'
+            }
             placeholder={connection?.id ? '留空则保持不变' : '登录密码'}
-            autoComplete="new-password"
           />
 
-          <Input
+          <SecretInput
             label="OTP 种子（可选，base32）"
             value={bastionOtpSeed}
-            onChange={(e) => setBastionOtpSeed(e.target.value)}
+            onChange={setBastionOtpSeed}
+            stored={
+              connection?.id && connectionType === 'bastion'
+                ? bastionOtpSeedShape
+                : 'none'
+            }
             placeholder="有则自动算验证码，没有则连接时手输"
+            onClear={
+              connection?.id ? () => void clearBastionOtpSeed() : undefined
+            }
           />
 
           <div className="grid grid-cols-2 gap-3">
@@ -819,7 +771,6 @@ export default function ConnectionForm({
                 value={jumpAuthMethod}
                 onChange={(v) => {
                   setJumpAuthMethod(v);
-                  setJumpCredDirty(false);
                   setJumpPassword('');
                   setJumpPassphrase('');
                 }}
@@ -832,33 +783,18 @@ export default function ConnectionForm({
             </div>
 
             {jumpAuthMethod === 'Password' && (
-              <div>
-                {hasJumpPassword && !jumpCredDirty && !jumpPassword ? (
-                  <div className="flex items-center justify-between gap-2">
-                    <span className="text-body text-fg-secondary">密码：已设置</span>
-                    <Button
-                      variant="secondary"
-                      size="sm"
-                      onClick={() => setJumpCredDirty(true)}
-                    >
-                      修改
-                    </Button>
-                  </div>
-                ) : (
-                  <Input
-                    label="密码"
-                    type="password"
-                    value={jumpPassword}
-                    onChange={(e) => {
-                      setJumpPassword(e.target.value);
-                      setJumpCredDirty(true);
-                    }}
-                    placeholder="跳板机密码"
-                    error={errors.jumpPassword}
-                    autoComplete="new-password"
-                  />
-                )}
-              </div>
+              <SecretInput
+                label="密码"
+                value={jumpPassword}
+                onChange={setJumpPassword}
+                stored={
+                  connection?.id && useJump ? jumpPasswordShape : 'none'
+                }
+                placeholder={
+                  connection?.id ? '留空则保持不变' : '跳板机密码'
+                }
+                error={errors.jumpPassword}
+              />
             )}
 
             {jumpAuthMethod === 'PrivateKey' && (
@@ -914,30 +850,19 @@ export default function ConnectionForm({
                     error={errors.jumpKeyPath}
                   />
                 )}
-                {hasJumpPassphrase && !jumpCredDirty && !jumpPassphrase ? (
-                  <div className="flex items-center justify-between gap-2">
-                    <span className="text-body text-fg-secondary">密钥密码：已设置</span>
-                    <Button
-                      variant="secondary"
-                      size="sm"
-                      onClick={() => setJumpCredDirty(true)}
-                    >
-                      修改
-                    </Button>
-                  </div>
-                ) : (
-                  <Input
-                    label="密钥密码（可选）"
-                    type="password"
-                    value={jumpPassphrase}
-                    onChange={(e) => {
-                      setJumpPassphrase(e.target.value);
-                      setJumpCredDirty(true);
-                    }}
-                    placeholder="私钥 passphrase"
-                    autoComplete="new-password"
-                  />
-                )}
+                <SecretInput
+                  label="密钥密码（可选）"
+                  value={jumpPassphrase}
+                  onChange={setJumpPassphrase}
+                  stored={
+                    connection?.id && useJump
+                      ? jumpPassphraseShape
+                      : 'none'
+                  }
+                  placeholder={
+                    connection?.id ? '留空则保持不变' : '私钥 passphrase'
+                  }
+                />
               </>
             )}
           </div>
@@ -960,38 +885,6 @@ export default function ConnectionForm({
           保存
         </Button>
       </div>
-
-      {/* Password reset prompt (edit mode, password auth only) */}
-      {connection?.id && (
-        <PasswordPrompt
-          open={passwordPromptOpen}
-          title="重设密码"
-          description={
-            '密码会加密保存到本设备，新连接自动使用。' +
-            (passwordSaveError ? `上次没能保存：${passwordSaveError}` : '')
-          }
-          submitLabel="保存"
-          onSubmit={(password) => {
-            void tauri
-              .savePassword(connection.id, password)
-              .then(() => {
-                setHasLoginPassword(true);
-                setPasswordSaveError(null);
-                setPasswordPromptOpen(false);
-              })
-              .catch((err) => {
-                console.warn('保存密码到密钥链失败:', err);
-                // 浮层留在原地、把原因写进描述：用户刚输入的内容还在，直接再点一次
-                // 「保存」即可重试。关掉才算成功，绝不能"关了但没存上"。
-                setPasswordSaveError(secretSaveFailedMessage('密码', err, 'form'));
-              });
-          }}
-          onCancel={() => {
-            setPasswordSaveError(null);
-            setPasswordPromptOpen(false);
-          }}
-        />
-      )}
 
       {/* 私钥库：选文件 / 粘贴内容 / 重命名 / 删除都在同一个界面里 */}
       <Modal

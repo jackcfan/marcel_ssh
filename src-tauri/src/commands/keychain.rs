@@ -143,6 +143,37 @@ pub async fn config_delete_bastion_otp_seed(connection_id: String) -> Result<(),
     keychain::delete(&SecretSlot::BastionOtpSeed(connection_id))
 }
 
+/// 表单回显用：已保存凭证的形态。
+///
+/// `None` = 没存过；`Some(false)` = 普通值；`Some(true)` = `${变量}` 环境变量引用。
+/// **不回传凭证内容**，只回答「有没有、是不是引用」——表单据此把输入框回显成
+/// `********` 或 `${********}`，让用户一眼看出这条连接到底录没录密码。
+///
+/// `kind` 与连接表单里的密码类字段一一对应。sudo 密码不在其中：它不在表单里编辑，
+/// 值也不是纯字符串（带目标三元组的 JSON）。
+#[tauri::command]
+pub async fn config_stored_secret_shape(
+    connection_id: String,
+    kind: String,
+) -> Result<Option<bool>, AppError> {
+    let slot = match kind.as_str() {
+        "login_password" => SecretSlot::SshPassword(connection_id),
+        "passphrase" => SecretSlot::SshKeyPassphrase(connection_id),
+        "jump_password" => SecretSlot::JumpPassword(connection_id),
+        "jump_passphrase" => SecretSlot::JumpKeyPassphrase(connection_id),
+        "bastion_password" => SecretSlot::BastionPassword(connection_id),
+        "bastion_otp_seed" => SecretSlot::BastionOtpSeed(connection_id),
+        other => return Err(AppError::Config(format!("未知的凭证类型：{other}"))),
+    };
+    Ok(keychain::get(&slot)?.map(|value| is_env_reference(&value)))
+}
+
+/// 凭证里存的是不是 `${key}` 环境变量引用（保存时就是把字面量写进钥匙串的）。
+fn is_env_reference(value: &str) -> bool {
+    let value = value.trim();
+    value.len() > 3 && value.starts_with("${") && value.ends_with('}')
+}
+
 /// 把一条连接的密钥复制到另一条（只补 target 里空缺的槽位，不覆盖用户新填的）。
 /// 用于「复制连接」：新连接继承原连接的密码 / 私钥口令 / 跳板机 / 堡垒机 / OTP 种子。
 #[tauri::command]
@@ -331,4 +362,19 @@ pub async fn config_has_env_var_value(key: String) -> Result<bool, AppError> {
 #[tauri::command]
 pub async fn config_delete_env_var_value(key: String) -> Result<(), AppError> {
     keychain::delete(&SecretSlot::EnvVarValue(key))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::is_env_reference;
+
+    #[test]
+    fn recognizes_env_references_only() {
+        assert!(is_env_reference("${db_password}"));
+        assert!(is_env_reference("  ${otp_seed}  "));
+        assert!(!is_env_reference("plain-password"));
+        assert!(!is_env_reference("${}"));
+        assert!(!is_env_reference("${unclosed"));
+        assert!(!is_env_reference("prefix ${key}"));
+    }
 }

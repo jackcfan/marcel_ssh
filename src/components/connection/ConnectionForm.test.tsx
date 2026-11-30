@@ -8,36 +8,42 @@ import type { SavedConnection } from '@/lib/types';
 
 const {
   listKeys,
-  hasPassphrase,
-  hasPassword,
+  storedSecretShape,
   hasSudoPassword,
   savePassphrase,
   savePassword,
   deletePassphrase,
   deletePassword,
   deleteSudoPassword,
+  saveBastionPassword,
+  saveBastionOtpSeed,
+  deleteBastionOtpSeed,
 } = vi.hoisted(() => ({
   listKeys: vi.fn(),
-  hasPassphrase: vi.fn(),
-  hasPassword: vi.fn(),
+  storedSecretShape: vi.fn(),
   hasSudoPassword: vi.fn(),
   savePassphrase: vi.fn(),
   savePassword: vi.fn(),
   deletePassphrase: vi.fn(),
   deletePassword: vi.fn(),
   deleteSudoPassword: vi.fn(),
+  saveBastionPassword: vi.fn(),
+  saveBastionOtpSeed: vi.fn(),
+  deleteBastionOtpSeed: vi.fn(),
 }));
 
 vi.mock('@/lib/tauri', () => ({
   listKeys,
-  hasPassphrase,
-  hasPassword,
+  storedSecretShape,
   hasSudoPassword,
   savePassphrase,
   savePassword,
   deletePassphrase,
   deletePassword,
   deleteSudoPassword,
+  saveBastionPassword,
+  saveBastionOtpSeed,
+  deleteBastionOtpSeed,
   hasJumpPassword: vi.fn().mockResolvedValue(false),
   hasJumpPassphrase: vi.fn().mockResolvedValue(false),
   saveJumpPassword: vi.fn(),
@@ -58,13 +64,35 @@ const PRIVATE_KEY_CONN: SavedConnection = {
   keyPath: '~/.ssh/id_ed25519',
 };
 
+const PASSWORD_CONN: SavedConnection = {
+  id: 'c1',
+  name: '生产机',
+  host: '10.0.0.1',
+  port: 22,
+  username: 'root',
+  authMethod: 'Password',
+};
+
+const BASTION_CONN: SavedConnection = {
+  id: 'b1',
+  name: '堡垒机',
+  host: '1.2.3.4',
+  port: 22,
+  username: 'ops',
+  authMethod: 'Password',
+  connectionType: 'bastion',
+  bastionHost: '1.2.3.4',
+  bastionPort: 22,
+  bastionUsername: 'ops',
+};
+
 let container: HTMLDivElement;
 let root: Root;
 const onSave = vi.fn();
 const onCancel = vi.fn();
 const onSecretsSaveError = vi.fn();
 
-async function render(connection: SavedConnection = PRIVATE_KEY_CONN) {
+async function renderForm(connection: SavedConnection | undefined) {
   container = document.createElement('div');
   document.body.appendChild(container);
   root = createRoot(container);
@@ -78,6 +106,15 @@ async function render(connection: SavedConnection = PRIVATE_KEY_CONN) {
       />,
     );
   });
+}
+
+async function render(connection: SavedConnection = PRIVATE_KEY_CONN) {
+  await renderForm(connection);
+}
+
+/** 新建连接（没有 connection）。 */
+async function renderNew() {
+  await renderForm(undefined);
 }
 
 /** 按 label 文案找输入框（桌面 Input 把 label 与 input 放在同一个包裹元素里）。 */
@@ -106,17 +143,26 @@ async function type(input: HTMLInputElement, value: string) {
   });
 }
 
+/** 让某个槽位“已保存”。kind 与 Rust `config_stored_secret_shape` 一致。 */
+function storedSecret(kind: string, shape: 'plain' | 'env') {
+  storedSecretShape.mockImplementation(async (_id: string, requested: string) =>
+    requested === kind ? shape : 'none',
+  );
+}
+
 beforeEach(() => {
   vi.clearAllMocks();
   listKeys.mockResolvedValue([]);
-  hasPassphrase.mockResolvedValue(false);
-  hasPassword.mockResolvedValue(false);
+  storedSecretShape.mockResolvedValue('none');
   hasSudoPassword.mockResolvedValue(false);
   savePassphrase.mockResolvedValue(undefined);
   savePassword.mockResolvedValue(undefined);
   deletePassphrase.mockResolvedValue(undefined);
   deletePassword.mockResolvedValue(undefined);
   deleteSudoPassword.mockResolvedValue(undefined);
+  saveBastionPassword.mockResolvedValue(undefined);
+  saveBastionOtpSeed.mockResolvedValue(undefined);
+  deleteBastionOtpSeed.mockResolvedValue(undefined);
 });
 
 afterEach(() => {
@@ -167,15 +213,17 @@ describe('私钥连接的登录密码', () => {
     expect(savePassphrase).not.toHaveBeenCalled();
   });
 
-  it('已保存时显示「已保存 / 修改 / 清除」，清除走 deletePassword', async () => {
-    hasPassword.mockResolvedValue(true);
+  it('已保存时回显固定掩码，清除走 deletePassword', async () => {
+    storedSecret('login_password', 'plain');
     await render();
 
-    expect(container.textContent).toContain('登录密码：已保存');
+    const input = inputByLabel('登录密码');
+    expect(input.value).toBe('********');
     await act(async () => buttonByText('清除').click());
 
     expect(deletePassword).toHaveBeenCalledWith('c1');
     expect(deletePassphrase).not.toHaveBeenCalled();
+    expect(input.value).toBe('');
   });
 
   it('密码认证下不出现这个字段（那是登录密码本身，另有一套）', async () => {
@@ -185,53 +233,124 @@ describe('私钥连接的登录密码', () => {
   });
 });
 
-const PASSWORD_CONN: SavedConnection = {
-  id: 'c1',
-  name: '生产机',
-  host: '10.0.0.1',
-  port: 22,
-  username: 'root',
-  authMethod: 'Password',
-};
-
 /**
- * 密码认证下的「清除」。
+ * 密码认证的密码输入。
  *
- * 密钥链里 account = 连接 id 的那条，在密码认证下就是登录密码。以前桌面只有私钥
- * 分支给它配了清除入口，密码认证分支既不写也不删 —— 于是 PasswordPrompt 里那句
- * 「要清掉已保存的凭证，用连接设置里的『清除』」在桌面密码认证场景指向一个不存在
- * 的控件（移动端两个分支都有）。这一组钉住补上的入口，别让它再掉。
+ * 以前新建连接时根本没有密码框（只有编辑模式下的「重设密码」浮层），密码被藏起来
+ * 了；编辑时已保存的密码也只显示一行「已保存」，看不出有没有录。现在统一成：没录
+ * 就留空，录了就回显 `********`，环境变量引用回显 `${********}`。
  */
-describe('密码认证：已保存密码的清除入口', () => {
-  it('已保存时显示「已保存 / 修改 / 清除」，清除走 deletePassword', async () => {
-    hasPassword.mockResolvedValue(true);
+describe('密码认证：密码输入框', () => {
+  it('新建连接也提供密码输入框，填写后保存到密钥链', async () => {
+    await renderNew();
+    await type(inputByLabel('名称'), '测试机');
+    await type(inputByLabel('主机'), '10.0.0.9');
+    await type(inputByLabel('用户名'), 'root');
+
+    const input = inputByLabel('密码（可选）');
+    expect(input.value).toBe('');
+    await type(input, 'new-pw');
+    await act(async () => buttonByText('保存').click());
+
+    expect(savePassword).toHaveBeenCalledWith(expect.any(String), 'new-pw');
+  });
+
+  it('新建连接可以把密码写成环境变量引用（原样存进密钥链）', async () => {
+    await renderNew();
+    await type(inputByLabel('名称'), '测试机');
+    await type(inputByLabel('主机'), '10.0.0.9');
+    await type(inputByLabel('用户名'), 'root');
+    await type(inputByLabel('密码（可选）'), '${prod_password}');
+    await act(async () => buttonByText('保存').click());
+
+    expect(savePassword).toHaveBeenCalledWith(expect.any(String), '${prod_password}');
+  });
+
+  it('编辑时已保存的密码回显 ********（不是空框，也不再是「已保存」一行）', async () => {
+    storedSecret('login_password', 'plain');
     await render(PASSWORD_CONN);
 
-    expect(container.textContent).toContain('密码：已保存');
-    await act(async () => buttonByText('清除').click());
+    const input = inputByLabel('密码（可选）');
+    expect(input.value).toBe('********');
+    expect(input.type).toBe('text');
+    expect(container.textContent).not.toContain('密码：已保存');
+    expect(buttonByText('清除')).toBeTruthy();
+  });
 
+  it('已保存的是环境变量引用时回显 ${********}', async () => {
+    storedSecret('login_password', 'env');
+    await render(PASSWORD_CONN);
+
+    expect(inputByLabel('密码（可选）').value).toBe('${********}');
+  });
+
+  it('聚焦后掩码让位给输入，失焦且没输入时掩码回来', async () => {
+    storedSecret('login_password', 'plain');
+    await render(PASSWORD_CONN);
+    const input = inputByLabel('密码（可选）');
+
+    await act(async () => {
+      input.dispatchEvent(new FocusEvent('focusin', { bubbles: true }));
+    });
+    expect(input.value).toBe('');
+
+    await act(async () => {
+      input.dispatchEvent(new FocusEvent('focusout', { bubbles: true }));
+    });
+    expect(input.value).toBe('********');
+  });
+
+  it('留空保存不会把已保存的密码写回来', async () => {
+    storedSecret('login_password', 'plain');
+    await render(PASSWORD_CONN);
+    await act(async () => buttonByText('保存').click());
+
+    expect(savePassword).not.toHaveBeenCalled();
+  });
+
+  it('清除后输入框留空，保存也不会写回', async () => {
+    storedSecret('login_password', 'plain');
+    await render(PASSWORD_CONN);
+
+    await act(async () => buttonByText('清除').click());
     expect(deletePassword).toHaveBeenCalledWith('c1');
-    expect(deletePassphrase).not.toHaveBeenCalled();
-  });
-
-  it('未保存时不给「清除」，但留着「重设密码」', async () => {
-    hasPassword.mockResolvedValue(false);
-    await render(PASSWORD_CONN);
-
-    expect(container.textContent).not.toContain('密码：已保存');
-    expect(buttonByText('重设密码')).toBeTruthy();
-    expect(() => buttonByText('清除')).toThrow();
-  });
-
-  it('清除后那一行消失，且保存不会把密钥链里的密码写回来', async () => {
-    hasPassword.mockResolvedValue(true);
-    await render(PASSWORD_CONN);
-
-    await act(async () => buttonByText('清除').click());
-    expect(container.textContent).not.toContain('密码：已保存');
+    expect(inputByLabel('密码（可选）').value).toBe('');
 
     await act(async () => buttonByText('保存').click());
     expect(savePassword).not.toHaveBeenCalled();
+  });
+});
+
+/**
+ * 堡垒机的密码 / OTP 种子。
+ *
+ * OTP 种子以前编辑时不回填，而且留空保存会把旧种子当成「用户清空了」删掉。
+ * 现在回显掩码，留空 = 保持不变，删除只能走明确的「清除」。
+ */
+describe('堡垒机：密码与 OTP 种子', () => {
+  it('已保存的 OTP 种子回显掩码，环境变量引用回显 ${********}', async () => {
+    storedSecret('bastion_otp_seed', 'plain');
+    await render(BASTION_CONN);
+
+    expect(inputByLabel('OTP 种子').value).toBe('********');
+  });
+
+  it('留空保存不会删掉已保存的 OTP 种子', async () => {
+    storedSecret('bastion_otp_seed', 'plain');
+    await render(BASTION_CONN);
+    await act(async () => buttonByText('保存').click());
+
+    expect(deleteBastionOtpSeed).not.toHaveBeenCalled();
+    expect(saveBastionOtpSeed).not.toHaveBeenCalled();
+  });
+
+  it('清除 OTP 种子走 deleteBastionOtpSeed', async () => {
+    storedSecret('bastion_otp_seed', 'env');
+    await render(BASTION_CONN);
+
+    expect(inputByLabel('OTP 种子').value).toBe('${********}');
+    await act(async () => buttonByText('清除').click());
+    expect(deleteBastionOtpSeed).toHaveBeenCalledWith('b1');
   });
 });
 
@@ -259,15 +378,6 @@ describe('sudo 密码：独立于登录凭据的清除入口', () => {
     expect(container.textContent).not.toContain('sudo 密码：已保存');
   });
 });
-
-/** 提交按钮（PasswordPrompt 里显式写了 type="submit"；表单自己的 Button 没有该属性）。 */
-function submitButton(): HTMLButtonElement {
-  const el = Array.from(document.querySelectorAll('button')).find(
-    (b) => b.getAttribute('type') === 'submit',
-  );
-  if (!el) throw new Error('找不到提交按钮');
-  return el as HTMLButtonElement;
-}
 
 /**
  * 凭证没写进密钥链时必须出声。
@@ -303,42 +413,6 @@ describe('凭证写入失败要说出来', () => {
 
     expect(onSave).toHaveBeenCalledTimes(1);
     expect(onSecretsSaveError).not.toHaveBeenCalled();
-  });
-
-  it('「重设密码」失败时浮层留原地、把原因写进说明，而不是关掉假装成功', async () => {
-    hasPassword.mockResolvedValue(false);
-    savePassword.mockRejectedValueOnce({
-      kind: 'Config',
-      message: '密钥链初始化失败',
-    });
-    await render(PASSWORD_CONN);
-
-    await act(async () => buttonByText('重设密码').click());
-    const input = document.querySelector<HTMLInputElement>('input[type="password"]');
-    if (!input) throw new Error('找不到密码输入框');
-    await type(input, 'new-pw');
-    await act(async () => submitButton().click());
-
-    // 浮层还在，原因写在说明里，用户输入也还在（可直接重试）
-    expect(document.querySelector<HTMLInputElement>('input[type="password"]')?.value).toBe(
-      'new-pw',
-    );
-    expect(document.body.textContent).toContain('密钥链初始化失败');
-  });
-
-  it('「重设密码」成功后表单转为「密码：已保存」，不留下失败说明', async () => {
-    hasPassword.mockResolvedValue(false);
-    await render(PASSWORD_CONN);
-
-    await act(async () => buttonByText('重设密码').click());
-    const input = document.querySelector<HTMLInputElement>('input[type="password"]');
-    if (!input) throw new Error('找不到密码输入框');
-    await type(input, 'new-pw');
-    await act(async () => submitButton().click());
-
-    expect(savePassword).toHaveBeenCalledWith('c1', 'new-pw');
-    expect(container.textContent).toContain('密码：已保存');
-    expect(document.body.textContent).not.toContain('上次没能保存');
   });
 });
 

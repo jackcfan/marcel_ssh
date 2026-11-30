@@ -1321,6 +1321,7 @@ pub fn run() {
             commands::keychain::config_save_bastion_otp_seed,
             commands::keychain::config_has_bastion_otp_seed,
             commands::keychain::config_delete_bastion_otp_seed,
+            commands::keychain::config_stored_secret_shape,
             commands::keychain::config_save_env_var_value,
             commands::keychain::config_has_env_var_value,
             commands::keychain::config_delete_env_var_value,
