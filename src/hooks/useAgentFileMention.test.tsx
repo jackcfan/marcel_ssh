@@ -2,13 +2,13 @@
 import { act, useRef, type KeyboardEvent as ReactKeyboardEvent, type RefObject } from 'react';
 import { createRoot, type Root } from 'react-dom/client';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import type { SftpFileEntry } from '@/lib/types';
+import type { RemotePathEntry } from '@/lib/types';
 
-const { sftpListDir } = vi.hoisted(() => ({
-  sftpListDir: vi.fn(),
+const { remoteListDirForCompletion } = vi.hoisted(() => ({
+  remoteListDirForCompletion: vi.fn(),
 }));
 vi.mock('@/lib/tauri', () => ({
-  sftpListDir,
+  remoteListDirForCompletion,
   agentDeleteMessageImage: vi.fn(),
   agentReadMessageImage: vi.fn(),
 }));
@@ -19,15 +19,15 @@ import { useAgentDraftStore } from '@/stores/agentDraftStore';
 
 (globalThis as Record<string, unknown>).IS_REACT_ACT_ENVIRONMENT = true;
 
-const entry = (name: string, is_dir = false): SftpFileEntry => ({
-  name, is_dir, is_file: !is_dir, is_symlink: false, size: 0, mode: 0o644,
-});
+const entry = (name: string, is_dir = false): RemotePathEntry => ({ name, is_dir });
 
 const DRAFT_KEY = 'conv:test';
 let host: HTMLDivElement;
 let root: Root;
 let api: AgentFileMentionApi;
 let textarea: HTMLTextAreaElement;
+/** 每次渲染的面板状态，用于断言「中途没有关过」。 */
+let renders: { open: boolean; loading: boolean }[] = [];
 
 function Harness(props: { sessionId: string | null; canInteract: boolean }) {
   const inputRef = useRef<HTMLTextAreaElement>(null);
@@ -38,6 +38,7 @@ function Harness(props: { sessionId: string | null; canInteract: boolean }) {
     inputRef: inputRef as RefObject<HTMLTextAreaElement>,
     setInput: (text) => useAgentDraftStore.getState().setText(DRAFT_KEY, text),
   });
+  renders.push({ open: api.open, loading: api.loading });
   return <textarea ref={inputRef} />;
 }
 
@@ -73,7 +74,7 @@ function key(k: string, opts: KeyOptions = {}): ReactKeyboardEvent<HTMLTextAreaE
 beforeEach(async () => {
   remoteDirCache.clear();
   useAgentDraftStore.setState({ drafts: {} });
-  sftpListDir.mockImplementation(async (_s: string, path: string) => {
+  remoteListDirForCompletion.mockImplementation(async (_s: string, path: string) => {
     if (path === '/') {
       return [entry('data', true), entry('etc', true), entry('notes.txt')];
     }
@@ -189,22 +190,53 @@ describe('useAgentFileMention', () => {
   });
 
   it('does not let a stale session result render after switching sessions', async () => {
-    let resolveOld!: (v: SftpFileEntry[]) => void;
-    sftpListDir.mockImplementationOnce(() => new Promise<SftpFileEntry[]>((r) => { resolveOld = r; }));
+    let resolveOld!: (v: RemotePathEntry[]) => void;
+    remoteListDirForCompletion.mockImplementationOnce(() => new Promise<RemotePathEntry[]>((r) => { resolveOld = r; }));
     await type('@/');
     await act(async () => root.render(<Harness sessionId="s2" canInteract />));
-    sftpListDir.mockResolvedValue([]);
+    remoteListDirForCompletion.mockResolvedValue([]);
     await flush();
     await act(async () => { resolveOld([entry('old-only')]); await Promise.resolve(); });
     expect(api.entries.some((e) => e.name === 'old-only')).toBe(false);
   });
 
   it('surfaces a listing error but still lets Enter fall through', async () => {
-    sftpListDir.mockRejectedValue(new Error('permission denied'));
+    remoteListDirForCompletion.mockRejectedValue(new Error('permission denied'));
     await type('@/');
     expect(api.dir).toBe('/');
     expect(api.error).toContain('permission denied');
     expect(press('Enter')).toBe(false);
+  });
+
+  it('keeps the panel open in a loading state while descending into a directory', async () => {
+    await type('@/');
+    let resolveData!: (v: RemotePathEntry[]) => void;
+    remoteListDirForCompletion.mockImplementationOnce(
+      () => new Promise<RemotePathEntry[]>((r) => { resolveData = r; }),
+    );
+    renders = [];
+    expect(press('Tab')).toBe(true);
+    await flush();
+    expect(api.dir).toBe('/data');
+    expect(api.open).toBe(true);
+    expect(api.loading).toBe(true);
+    expect(api.entries).toEqual([]);
+    // 加载中按 Enter 不能把半截路径发出去。
+    expect(press('Enter')).toBe(true);
+    await act(async () => { resolveData([entry('logs', true)]); await Promise.resolve(); });
+    await flush();
+    expect(api.loading).toBe(false);
+    expect(api.entries.map((e) => e.name)).toEqual(['logs']);
+    expect(renders.every((r) => r.open)).toBe(true);
+  });
+
+  it('renders a cached directory without a loading flash', async () => {
+    await type('@/');
+    await type('');
+    renders = [];
+    await type('@/');
+    expect(renders.some((r) => r.loading)).toBe(false);
+    expect(api.entries.map((e) => e.name)).toEqual(['data', 'etc', 'notes.txt']);
   });
 
   it('does nothing when the session is disconnected', async () => {

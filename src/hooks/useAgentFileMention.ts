@@ -8,7 +8,7 @@ import {
   type KeyboardEvent,
   type RefObject,
 } from 'react';
-import type { SftpFileEntry } from '@/lib/types';
+import type { RemotePathEntry } from '@/lib/types';
 import { getErrorMessage } from '@/lib/errors';
 import {
   buildMentionInsertion,
@@ -22,14 +22,17 @@ import { useAgentDraftStore } from '@/stores/agentDraftStore';
 /**
  * Agent 输入框 `@` 路径补全的状态机：把草稿文本、光标、远端目录缓存和键盘交互
  * 串在一起。补全对象是**当前 SSH 会话从根目录开始的绝对 POSIX 路径**，列举走
- * `remoteDirCache`；相对路径与家目录不参与补全（agent 没有工作目录概念）。
+ * `remoteDirCache`（按 shell 视角列举，不走 SFTP——SFTP 可能被 chroot，根与 shell 不一致）；
+ * 相对路径与家目录不参与补全（agent 没有工作目录概念）。
  */
 export interface AgentFileMentionApi {
   open: boolean;
   dir: string | null;
-  entries: SftpFileEntry[];
+  entries: RemotePathEntry[];
   activeIndex: number;
   error: string | null;
+  /** 正在列举当前目录：面板保持打开并显示加载态，不先收起再弹出。 */
+  loading: boolean;
   /** 输入区每次内容/光标变化后回调（`caret` 为光标前的位置）。 */
   onDraftChange: (value: string, caret: number) => void;
   /** 选中 / 点击 / 按键后重新读取 textarea 的真实光标。 */
@@ -51,7 +54,7 @@ interface UseAgentFileMentionArgs {
 interface MentionListing {
   sessionId: string;
   dir: string;
-  entries: SftpFileEntry[];
+  entries: RemotePathEntry[];
   error: string | null;
   loading: boolean;
 }
@@ -87,14 +90,25 @@ export function useAgentFileMention({
     listing && listing.sessionId === sessionId && listing.dir === targetDir
       ? listing
       : null;
+  // 缓存里已有的目录同步拿出来，避免「先加载态、下一拍才出结果」的闪烁。
+  const cachedEntries = useMemo(
+    () =>
+      currentListing === null && canInteract && sessionId && targetDir !== null
+        ? remoteDirCache.peek(sessionId, targetDir)
+        : null,
+    [currentListing, canInteract, sessionId, targetDir],
+  );
   const error = currentListing?.error ?? null;
-  const loading = currentListing?.loading ?? false;
+  // 目标目录还没有任何结果（列举 effect 尚未跑到或请求在途）都算加载中。
+  const loading =
+    target !== null &&
+    (currentListing ? currentListing.loading : cachedEntries === null);
   const entries = useMemo(
     () =>
       target
-        ? filterMentionEntries(currentListing?.entries ?? [], target.prefix)
+        ? filterMentionEntries(currentListing?.entries ?? cachedEntries ?? [], target.prefix)
         : [],
-    [currentListing, target],
+    [currentListing, cachedEntries, target],
   );
 
   const tokenSignature = token
@@ -110,15 +124,19 @@ export function useAgentFileMention({
     canInteract &&
     sessionId !== null &&
     target !== null &&
-    !loading &&
     dismissed !== tokenSignature &&
-    (entries.length > 0 || error !== null);
+    (loading || entries.length > 0 || error !== null);
 
   // 列举目标目录：序号守卫保证切会话/换目录后的迟到结果被丢弃。
   useEffect(() => {
     const seq = ++seqRef.current;
     if (!canInteract || !sessionId || targetDir === null) {
       setListing(null);
+      return;
+    }
+    const cached = remoteDirCache.peek(sessionId, targetDir);
+    if (cached) {
+      setListing({ sessionId, dir: targetDir, entries: cached, error: null, loading: false });
       return;
     }
     setListing({ sessionId, dir: targetDir, entries: [], error: null, loading: true });
@@ -215,7 +233,8 @@ export function useAgentFileMention({
             pick(activeIndex);
             return true;
           }
-          return false;
+          // 加载中面板还开着：吞掉 Enter，免得把半截路径当消息发出去。
+          return open && loading;
         case 'ArrowUp':
           if (!open || count === 0) return false;
           setActiveIndex((index) => (index - 1 + count) % count);
@@ -241,6 +260,7 @@ export function useAgentFileMention({
       target,
       entries,
       open,
+      loading,
       pick,
       activeIndex,
       tokenSignature,
@@ -253,6 +273,7 @@ export function useAgentFileMention({
     entries,
     activeIndex,
     error,
+    loading,
     onDraftChange,
     syncCaret,
     handleKeyDown,

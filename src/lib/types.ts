@@ -1760,6 +1760,12 @@ export interface SftpFileEntry {
   mode: number;
 }
 
+/** `@` 路径补全用的远端条目：按 shell 视角列举（不走 SFTP），目录含指向目录的符号链接。 */
+export interface RemotePathEntry {
+  name: string;
+  is_dir: boolean;
+}
+
 // Skill types
 
 /** 附属资源文件（目前只收 .md，相对 skill 根的路径）。 */

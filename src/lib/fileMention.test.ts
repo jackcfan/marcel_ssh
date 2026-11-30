@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import type { SftpFileEntry } from '@/lib/types';
+import type { RemotePathEntry } from '@/lib/types';
 import {
   buildMentionInsertion,
   extractMentionToken,
@@ -7,14 +7,7 @@ import {
   resolveMentionTarget,
 } from './fileMention';
 
-const entry = (name: string, is_dir = false): SftpFileEntry => ({
-  name,
-  is_dir,
-  is_file: !is_dir,
-  is_symlink: false,
-  size: 0,
-  mode: 0o644,
-});
+const entry = (name: string, is_dir = false): RemotePathEntry => ({ name, is_dir });
 
 describe('extractMentionToken', () => {
   it('finds a token after whitespace and uses the typed part before the caret', () => {

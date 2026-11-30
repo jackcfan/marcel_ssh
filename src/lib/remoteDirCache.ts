@@ -1,26 +1,26 @@
 /**
  * 远端目录列举的短期缓存（Agent @ 文件补全用）。
  *
- * 补全面板每次按键都可能对着同一个目录反复列举，SFTP 往返很贵；这里按
+ * 补全面板每次按键都可能对着同一个目录反复列举，每次都要在远端执行命令；这里按
  * `sessionId + path` 缓存 15 秒、最多 50 个目录，并发请求共享同一个在途
  * Promise。列举失败不缓存——下次调用会重试，权限问题不会在 TTL 内被掩盖。
  */
 
-import { sftpListDir } from '@/lib/tauri';
-import type { SftpFileEntry } from '@/lib/types';
+import { remoteListDirForCompletion } from '@/lib/tauri';
+import type { RemotePathEntry } from '@/lib/types';
 
 const DEFAULT_TTL_MS = 15_000;
 const DEFAULT_MAX_ENTRIES = 50;
 
 interface CacheEntry {
-  entries: SftpFileEntry[];
+  entries: RemotePathEntry[];
   loadedAt: number;
   lastUsed: number;
 }
 
 export interface RemoteDirCacheOptions {
   /** 实际列举目录的函数（测试可注入）。 */
-  listDir: (sessionId: string, path: string) => Promise<SftpFileEntry[]>;
+  listDir: (sessionId: string, path: string) => Promise<RemotePathEntry[]>;
   /** 时钟（测试可注入），默认 `Date.now`。 */
   now?: () => number;
   /** 缓存有效期，默认 15 秒。 */
@@ -39,7 +39,7 @@ export class RemoteDirCache {
   private readonly ttlMs: number;
   private readonly maxEntries: number;
   private readonly cache = new Map<string, CacheEntry>();
-  private readonly inFlight = new Map<string, Promise<SftpFileEntry[]>>();
+  private readonly inFlight = new Map<string, Promise<RemotePathEntry[]>>();
 
   constructor(options: RemoteDirCacheOptions) {
     this.listDir = options.listDir;
@@ -52,7 +52,7 @@ export class RemoteDirCache {
    * 取缓存中的列举结果；命中的同时刷新 LRU 时间。过期或不存在返回 null。
    * 不触发网络请求。
    */
-  peek(sessionId: string, path: string): SftpFileEntry[] | null {
+  peek(sessionId: string, path: string): RemotePathEntry[] | null {
     const key = keyOf(sessionId, path);
     const entry = this.cache.get(key);
     if (!entry) return null;
@@ -66,7 +66,7 @@ export class RemoteDirCache {
   }
 
   /** 取列举结果：命中直接返回，否则共享在途请求或发起新的列举。 */
-  get(sessionId: string, path: string): Promise<SftpFileEntry[]> {
+  get(sessionId: string, path: string): Promise<RemotePathEntry[]> {
     const cached = this.peek(sessionId, path);
     if (cached) return Promise.resolve(cached);
 
@@ -74,7 +74,7 @@ export class RemoteDirCache {
     const pending = this.inFlight.get(key);
     if (pending) return pending;
 
-    let request: Promise<SftpFileEntry[]>;
+    let request: Promise<RemotePathEntry[]>;
     try {
       // 同步发起，确保并发调用能在同一微任务内看到这个在途项。
       request = Promise.resolve(this.listDir(sessionId, path));
@@ -112,7 +112,7 @@ export class RemoteDirCache {
     this.inFlight.clear();
   }
 
-  private store(key: string, entries: SftpFileEntry[]): void {
+  private store(key: string, entries: RemotePathEntry[]): void {
     const at = this.now();
     this.cache.set(key, { entries, loadedAt: at, lastUsed: at });
     this.evictOverflow();
@@ -134,5 +134,5 @@ export class RemoteDirCache {
   }
 }
 
-/** 连接真实 SFTP 的共享缓存实例。 */
-export const remoteDirCache = new RemoteDirCache({ listDir: sftpListDir });
+/** 以 shell 视角列举远端目录的共享缓存实例（不走 SFTP，见后端 path_complete）。 */
+export const remoteDirCache = new RemoteDirCache({ listDir: remoteListDirForCompletion });

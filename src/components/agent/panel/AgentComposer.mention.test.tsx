@@ -3,13 +3,13 @@ import { act, createRef, type RefObject } from 'react';
 import { createRoot, type Root } from 'react-dom/client';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import type { AgentAttachments } from '@/hooks/useAgentAttachments';
-import type { SftpFileEntry } from '@/lib/types';
+import type { RemotePathEntry } from '@/lib/types';
 
-const { sftpListDir } = vi.hoisted(() => ({
-  sftpListDir: vi.fn(),
+const { remoteListDirForCompletion } = vi.hoisted(() => ({
+  remoteListDirForCompletion: vi.fn(),
 }));
 vi.mock('@/lib/tauri', () => ({
-  sftpListDir,
+  remoteListDirForCompletion,
   agentDeleteMessageImage: vi.fn(),
   agentReadMessageImage: vi.fn(),
 }));
@@ -34,9 +34,7 @@ import { remoteDirCache } from '@/lib/remoteDirCache';
 
 (globalThis as Record<string, unknown>).IS_REACT_ACT_ENVIRONMENT = true;
 
-const entry = (name: string, is_dir = false): SftpFileEntry => ({
-  name, is_dir, is_file: !is_dir, is_symlink: false, size: 0, mode: 0o644,
-});
+const entry = (name: string, is_dir = false): RemotePathEntry => ({ name, is_dir });
 
 const attachments = {
   draftKey: 'conv:c1',
@@ -82,7 +80,7 @@ beforeEach(async () => {
   useAgentDraftStore.setState({ drafts: {} });
   localStorage.clear();
   inputRef = createRef<HTMLTextAreaElement>();
-  sftpListDir.mockImplementation(async (_s: string, path: string) => {
+  remoteListDirForCompletion.mockImplementation(async (_s: string, path: string) => {
     if (path === '/') return [entry('data', true), entry('notes.txt')];
     if (path === '/data') return [entry('logs', true), entry('www', true)];
     return [];
@@ -132,6 +130,20 @@ afterEach(() => {
 });
 
 describe('AgentComposer @ mention wiring', () => {
+  it('lists the root directory for @/', async () => {
+    await type('@/');
+    expect(host.querySelector('[data-testid="agent-file-mention"]')).not.toBeNull();
+    const names = Array.from(host.querySelectorAll('[data-testid="agent-file-mention-item"]'))
+      .map((el) => el.textContent ?? '')
+      .join(' ');
+    expect(names).toContain('data');
+  });
+
+  it('does not trigger when @ is glued to Chinese text', async () => {
+    await type('看看@/');
+    expect(host.querySelector('[data-testid="agent-file-mention"]')).toBeNull();
+  });
+
   it('renders candidates for @/data and lets Tab complete instead of sending', async () => {
     await type('@/data');
     expect(host.querySelector('[data-testid="agent-file-mention"]')).not.toBeNull();
@@ -146,7 +158,9 @@ describe('AgentComposer @ mention wiring', () => {
 
   it('sends Enter when there is no match', async () => {
     await type('@/no-such');
-    expect(host.querySelector('[data-testid="agent-file-mention"]')).toBeNull();
+    // 列举期间面板以加载态打开过，结果无匹配后收起（jsdom 不跑退场动画，节点可能还在）。
+    expect(host.querySelector('[data-testid="agent-file-mention-item"]')).toBeNull();
+    expect(host.querySelector('[data-testid="agent-file-mention-loading"]')).toBeNull();
     const ev = new KeyboardEvent('keydown', { key: 'Enter', bubbles: true, cancelable: true });
     act(() => { textarea.dispatchEvent(ev); });
     expect(onKeyDown).toHaveBeenCalledTimes(1);

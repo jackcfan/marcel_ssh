@@ -378,6 +378,7 @@ impl SshManager {
             handle: shared_handle.clone(),
             jump_handle,
             sftp_meta: SharedSlot::new(),
+            path_shell: SharedSlot::new(),
         });
 
         self.connections
@@ -1463,6 +1464,7 @@ impl SshManager {
             handle: Arc::new(TokioMutex::new(client)),
             jump_handle: None,
             sftp_meta: SharedSlot::new(),
+            path_shell: SharedSlot::new(),
         });
         self.connections
             .write()
@@ -1536,6 +1538,7 @@ impl SshManager {
                 handle: Arc::new(TokioMutex::new(handle)),
                 jump_handle: None,
                 sftp_meta: SharedSlot::new(),
+                path_shell: SharedSlot::new(),
             }),
         );
     }
@@ -1657,6 +1660,7 @@ impl SshManager {
                 handle: Arc::new(TokioMutex::new(handle)),
                 jump_handle: None,
                 sftp_meta: SharedSlot::new(),
+                path_shell: SharedSlot::new(),
             }),
         );
     }
@@ -1846,6 +1850,7 @@ mod shared_sftp_tests {
                 handle: Arc::new(TokioMutex::new(handle)),
                 jump_handle: None,
                 sftp_meta: SharedSlot::new(),
+                path_shell: SharedSlot::new(),
             }),
         );
     }

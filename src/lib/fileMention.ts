@@ -1,4 +1,4 @@
-import type { SftpFileEntry } from '@/lib/types';
+import type { RemotePathEntry } from '@/lib/types';
 
 export interface MentionToken {
   /** `@` 在文本中的下标。 */
@@ -81,7 +81,7 @@ export function resolveMentionTarget(typed: string): MentionTarget | null {
  * 候选过滤与排序：隐藏项（`.` 开头）仅当前缀也以 `.` 开头时出现；前缀大小写敏感；
  * 目录优先，其次按名字码点排序。
  */
-export function filterMentionEntries(entries: SftpFileEntry[], prefix: string): SftpFileEntry[] {
+export function filterMentionEntries(entries: RemotePathEntry[], prefix: string): RemotePathEntry[] {
   const showHidden = prefix.startsWith('.');
   return entries
     .filter((entry) => (showHidden || !entry.name.startsWith('.')) && entry.name.startsWith(prefix))
@@ -98,7 +98,7 @@ export function buildMentionInsertion(
   source: string,
   token: MentionToken,
   dir: string,
-  entry: Pick<SftpFileEntry, 'name' | 'is_dir'>,
+  entry: Pick<RemotePathEntry, 'name' | 'is_dir'>,
 ): MentionInsertion {
   const absolute = dir === '/' ? '/' + entry.name : dir + '/' + entry.name;
   const inserted = `@${absolute}${entry.is_dir ? '/' : ' '}`;

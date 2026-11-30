@@ -159,6 +159,7 @@ export function AgentComposer({
           entries={mention.entries}
           activeIndex={mention.activeIndex}
           error={mention.error}
+          loading={mention.loading}
           onHover={mention.setActiveIndex}
           onPick={mention.pick}
         />
@@ -193,7 +194,7 @@ export function AgentComposer({
               : canInteract
                 ? isRunning
                   ? "任务进行中，回车可先排队，完成后自动发送..."
-                  : "描述您想要做的事情，输入 / 可查看命令..."
+                  : "描述您想要做的事情\n输入 / 可查看命令. 输入 @/ 选中文件"
                 : "请先连接到服务器..."
           }
           disabled={!canInteract}

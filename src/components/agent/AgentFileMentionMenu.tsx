@@ -1,5 +1,5 @@
 import { useEffect, useRef } from 'react';
-import type { SftpFileEntry } from '@/lib/types';
+import type { RemotePathEntry } from '@/lib/types';
 import { useAnimatedPresence } from '@/hooks/useAnimatedPresence';
 
 /**
@@ -12,9 +12,11 @@ import { useAnimatedPresence } from '@/hooks/useAnimatedPresence';
 export interface AgentFileMentionMenuProps {
   open: boolean;
   dir: string | null;
-  entries: SftpFileEntry[];
+  entries: RemotePathEntry[];
   activeIndex: number;
   error: string | null;
+  /** 正在列举 `dir`：显示加载行，面板不收起。 */
+  loading?: boolean;
   onHover: (index: number) => void;
   onPick: (index: number) => void;
 }
@@ -25,6 +27,7 @@ export default function AgentFileMentionMenu({
   entries,
   activeIndex,
   error,
+  loading = false,
   onHover,
   onPick,
 }: AgentFileMentionMenuProps): JSX.Element | null {
@@ -56,6 +59,13 @@ export default function AgentFileMentionMenu({
       <div ref={listRef} role="listbox" className="max-h-72 overflow-y-auto overscroll-contain p-1">
         {error ? (
           <div className="px-3 py-3 text-meta text-fg-tertiary">{error}</div>
+        ) : loading ? (
+          <div
+            data-testid="agent-file-mention-loading"
+            className="px-3 py-3 text-meta text-fg-tertiary"
+          >
+            加载中…
+          </div>
         ) : (
           entries.map((entry, index) => (
             <div

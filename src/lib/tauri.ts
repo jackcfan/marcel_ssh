@@ -65,6 +65,7 @@ import type {
   CheckCommandDraft,
   RiskRuleCatalog,
   SftpFileEntry,
+  RemotePathEntry,
   ModelInfo,
   ChannelKeyStatus,
   PluginManifest,
@@ -1509,6 +1510,14 @@ export async function sftpListDir(
   path: string,
 ): Promise<SftpFileEntry[]> {
   return invoke<SftpFileEntry[]>("sftp_list_dir", { sessionId, path });
+}
+
+/** 以 shell 视角列出远端目录（`@` 路径补全用），与终端 Tab 补全看到同一棵目录树；不走 SFTP。 */
+export async function remoteListDirForCompletion(
+  sessionId: string,
+  path: string,
+): Promise<RemotePathEntry[]> {
+  return invoke<RemotePathEntry[]>("remote_list_dir_for_completion", { sessionId, path });
 }
 
 export async function sftpMkdir(

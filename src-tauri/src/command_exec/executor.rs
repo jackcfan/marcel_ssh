@@ -287,6 +287,8 @@ pub(crate) async fn run_raw<O: OutputSink>(
         .ok_or_else(|| AppError::Ssh(format!("会话不存在: {}", session_id)))?;
 
     let deadline = tokio::time::sleep(timeout).deadline();
+    // 分段耗时（RUST_LOG=debug 可见）：开通道 / exec 应答 / 读完输出。
+    let started = std::time::Instant::now();
 
     let mut channel = conn
         .handle
@@ -295,13 +297,22 @@ pub(crate) async fn run_raw<O: OutputSink>(
         .channel_open_session()
         .await
         .map_err(|e| AppError::Ssh(format!("打开 exec 通道失败: {}", e)))?;
+    let channel_opened = started.elapsed();
 
     channel
         .exec(true, command.as_bytes())
         .await
         .map_err(|e| AppError::Ssh(format!("执行命令失败: {}", e)))?;
+    let exec_acked = started.elapsed();
 
     let result = read_channel(&mut channel, deadline, streaming, output, cancel).await;
+    log::debug!(
+        "command_exec: 会话 {} 耗时 open={:?} exec={:?} total={:?}",
+        session_id,
+        channel_opened,
+        exec_acked - channel_opened,
+        started.elapsed()
+    );
     if result.is_err() {
         let still_registered = ssh.is_generation_active(session_id, conn.generation).await;
         log::warn!(

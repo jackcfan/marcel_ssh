@@ -3,13 +3,11 @@ import { act } from 'react';
 import { createRoot, type Root } from 'react-dom/client';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import AgentFileMentionMenu from './AgentFileMentionMenu';
-import type { SftpFileEntry } from '@/lib/types';
+import type { RemotePathEntry } from '@/lib/types';
 
 (globalThis as Record<string, unknown>).IS_REACT_ACT_ENVIRONMENT = true;
 
-const entry = (name: string, is_dir = false): SftpFileEntry => ({
-  name, is_dir, is_file: !is_dir, is_symlink: false, size: 0, mode: 0o644,
-});
+const entry = (name: string, is_dir = false): RemotePathEntry => ({ name, is_dir });
 
 let host: HTMLDivElement;
 let root: Root;
@@ -46,6 +44,16 @@ describe('AgentFileMentionMenu', () => {
     expect(text).toContain('/etc');
     expect(text).toContain('nginx/');
     expect(text).toContain('hosts');
+  });
+
+  it('shows a loading row for the new directory instead of stale entries', () => {
+    act(() => root.render(
+      <AgentFileMentionMenu open loading dir="/data" entries={[]}
+        activeIndex={0} error={null} onHover={() => {}} onPick={() => {}} />,
+    ));
+    expect(host.querySelector('[data-testid="agent-file-mention-loading"]')).not.toBeNull();
+    expect(host.textContent).toContain('/data');
+    expect(host.querySelectorAll('[data-testid="agent-file-mention-item"]').length).toBe(0);
   });
 
   it('reports hover and pick by index', () => {

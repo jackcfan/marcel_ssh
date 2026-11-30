@@ -1377,6 +1377,7 @@ pub fn run() {
             commands::update::start_update_download,
             commands::update::update_capabilities,
             commands::sftp::sftp_list_dir,
+            commands::path_complete::remote_list_dir_for_completion,
             commands::sftp::sftp_mkdir,
             commands::sftp::sftp_remove,
             commands::sftp::sftp_remove_via_shell,
