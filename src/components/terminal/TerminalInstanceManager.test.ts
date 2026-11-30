@@ -54,10 +54,17 @@ const h = vi.hoisted(() => {
       this.scrolls.push({ line, contentAtCall: this.content });
       this.buffer.active.viewportY = line;
     }
+    scrollToBottomCalls = 0;
+    scrollToBottom() {
+      this.scrollToBottomCalls++;
+    }
     onData() {
       return { dispose() {} };
     }
-    attachCustomKeyEventHandler() {}
+    keyHandlers: Array<(e: KeyboardEvent) => boolean> = [];
+    attachCustomKeyEventHandler(fn: (e: KeyboardEvent) => boolean) {
+      this.keyHandlers.push(fn);
+    }
     /** 每次 refresh 的区间，用来断言「切回可见时整屏重绘」。 */
     refreshes: Array<{ start: number; end: number }> = [];
     refresh(start: number, end: number) {
@@ -80,6 +87,20 @@ const h = vi.hoisted(() => {
       return this.term!.content;
     }
   }
+  class FakeSearch {
+    static all: FakeSearch[] = [];
+    term: FakeTerminal | null = null;
+    findNext = vi.fn(() => true);
+    findPrevious = vi.fn(() => true);
+    clearDecorations = vi.fn();
+    constructor() {
+      FakeSearch.all.push(this);
+    }
+    activate(t: FakeTerminal) {
+      this.term = t;
+    }
+    dispose() {}
+  }
   class Inert {
     static clearTextureAtlasCalls = 0;
     activate() {}
@@ -94,7 +115,7 @@ const h = vi.hoisted(() => {
   }
   const handlers = new Map<string, (payload: unknown) => void>();
   const unsubscribed: string[] = [];
-  return { FakeTerminal, FakeSerialize, Inert, handlers, unsubscribed };
+  return { FakeTerminal, FakeSerialize, FakeSearch, Inert, handlers, unsubscribed };
 });
 
 vi.mock('@xterm/xterm', () => ({ Terminal: h.FakeTerminal }));
@@ -102,6 +123,7 @@ vi.mock('@xterm/addon-fit', () => ({ FitAddon: h.Inert }));
 vi.mock('@xterm/addon-web-links', () => ({ WebLinksAddon: h.Inert }));
 vi.mock('@xterm/addon-webgl', () => ({ WebglAddon: h.Inert }));
 vi.mock('@xterm/addon-serialize', () => ({ SerializeAddon: h.FakeSerialize }));
+vi.mock('@xterm/addon-search', () => ({ SearchAddon: h.FakeSearch }));
 vi.mock('@tauri-apps/plugin-clipboard-manager', () => ({ readText: vi.fn() }));
 vi.mock('@/lib/tauri', () => ({ sshSendInput: vi.fn(async () => {}), sshResize: vi.fn(async () => {}) }));
 vi.mock('@/lib/tauriEvent', () => ({
@@ -129,7 +151,13 @@ vi.mock('@/stores/settingsStore', () => ({
   },
 }));
 
+const logMocks = vi.hoisted(() => ({ append: vi.fn(), dispose: vi.fn(async () => {}) }));
+vi.mock('./terminalSessionLog', () => ({
+  terminalSessionLog: { append: logMocks.append, dispose: logMocks.dispose },
+}));
+
 import { PENDING_WAKE_CHARS } from '@/lib/terminalHibernation';
+import { sshSendInput } from '@/lib/tauri';
 import { terminalInstanceManager as mgr } from './TerminalInstanceManager';
 
 const { FakeTerminal } = h;
@@ -155,6 +183,9 @@ beforeEach(() => {
   h.Inert.clearTextureAtlasCalls = 0;
   h.handlers.clear();
   h.unsubscribed.length = 0;
+  h.FakeSearch.all.length = 0;
+  logMocks.append.mockClear();
+  logMocks.dispose.mockClear();
 });
 
 describe('休眠', () => {
@@ -471,5 +502,169 @@ describe('切回可见时强制重绘', () => {
     // 旧实例已释放，repaintAfterShow 应落在空 terminal 上直接跳过；新实例由快照写入重建
     expect(dormantTerm.refreshes).toEqual([]);
     expect(mgr.isDormant('s1')).toBe(false);
+  });
+});
+
+describe('右键与粘贴', () => {
+  it('右键只回调坐标与选区，不直接粘贴', async () => {
+    const inst = mgr.create('ctx');
+    mgr.attach('ctx', document.body.appendChild(document.createElement('div')));
+    (inst.terminal as unknown as InstanceType<typeof FakeTerminal>).selection = true;
+    const cb = vi.fn();
+    mgr.setContextMenuCallback(cb);
+    const event = new MouseEvent('contextmenu', { bubbles: true, cancelable: true, clientX: 12, clientY: 34 });
+    inst.container.dispatchEvent(event);
+    expect(event.defaultPrevented).toBe(true);
+    expect(cb).toHaveBeenCalledWith({ sessionId: 'ctx', x: 12, y: 34, hasSelection: true });
+    mgr.setContextMenuCallback(null);
+  });
+
+  it('单行剪贴板直接发送，多行进入确认', async () => {
+    mgr.create('paste');
+    const confirm = vi.fn();
+    mgr.onPasteConfirmChange(confirm);
+    const { readText } = await import('@tauri-apps/plugin-clipboard-manager');
+    vi.mocked(readText).mockResolvedValueOnce('ls');
+    await mgr.pasteFromClipboard('paste');
+    const { sshSendInput } = await import('@/lib/tauri');
+    expect(sshSendInput).toHaveBeenCalledWith('paste', 'ls');
+
+    vi.mocked(readText).mockResolvedValueOnce('a\nb');
+    await mgr.pasteFromClipboard('paste');
+    expect(confirm).toHaveBeenLastCalledWith({ text: 'a\nb', sessionId: 'paste' });
+    mgr.setPasteConfirm(null);
+  });
+
+  it('空剪贴板不发送', async () => {
+    mgr.create('empty');
+    const { readText } = await import('@tauri-apps/plugin-clipboard-manager');
+    const { sshSendInput } = await import('@/lib/tauri');
+    vi.mocked(sshSendInput).mockClear();
+    vi.mocked(readText).mockResolvedValueOnce('');
+    await mgr.pasteFromClipboard('empty');
+    expect(sshSendInput).not.toHaveBeenCalled();
+  });
+
+  it('Shift+Insert 触发粘贴并 preventDefault', async () => {
+    mgr.create('keys');
+    const { readText } = await import('@tauri-apps/plugin-clipboard-manager');
+    vi.mocked(readText).mockResolvedValueOnce('pwd');
+    const event = {
+      type: 'keydown', key: 'Insert', shiftKey: true, ctrlKey: false, altKey: false, metaKey: false,
+      preventDefault: vi.fn(),
+    } as unknown as KeyboardEvent;
+    expect(lastTerm().keyHandlers[0](event)).toBe(false);
+    expect(event.preventDefault).toHaveBeenCalled();
+    await settle();
+    const { sshSendInput } = await import('@/lib/tauri');
+    expect(sshSendInput).toHaveBeenCalledWith('keys', 'pwd');
+  });
+
+  it('Ctrl+V 不被自定义按键处理拦截，保持 xterm 的 ^V 语义', () => {
+    mgr.create('ctrl-v');
+    const event = {
+      type: 'keydown', key: 'v', shiftKey: false, ctrlKey: true, altKey: false, metaKey: false,
+      preventDefault: vi.fn(),
+    } as unknown as KeyboardEvent;
+    expect(lastTerm().keyHandlers[0](event)).toBe(true);
+    expect(event.preventDefault).not.toHaveBeenCalled();
+  });
+
+  it('原生 paste 事件被拦截', () => {
+    const inst = mgr.create('native');
+    const event = new Event('paste', { bubbles: true, cancelable: true });
+    inst.container.dispatchEvent(event);
+    expect(event.defaultPrevented).toBe(true);
+  });
+});
+
+describe('会话日志挂钩', () => {
+  it('远端输出经过 append', async () => {
+    mgr.create('log-s');
+    emit('log-s', 'remote');
+    expect(logMocks.append).toHaveBeenCalledWith('log-s', 'remote');
+  });
+
+  it('断线横幅也经过 append', () => {
+    mgr.create('log-b');
+    mgr.showDisconnectBanner('log-b', 'manual', 'done');
+    expect(logMocks.append).toHaveBeenCalledWith('log-b', expect.stringContaining('--- 已断开连接 ---'));
+  });
+
+  it('销毁会话调用 dispose', () => {
+    mgr.create('log-d');
+    mgr.destroy('log-d');
+    expect(logMocks.dispose).toHaveBeenCalledWith('log-d');
+  });
+
+  it('休眠期间输出仍进日志', async () => {
+    await backgroundSession('log-h', 'seed');
+    logMocks.append.mockClear();
+    await mgr.hibernate('log-h');
+    emit('log-h', 'sleeping');
+    expect(logMocks.append).toHaveBeenCalledWith('log-h', 'sleeping');
+  });
+});
+
+const lastSearch = () => h.FakeSearch.all[h.FakeSearch.all.length - 1];
+
+describe('查找 addon', () => {
+  it('findNext / findPrevious 透传并映射高亮参数', () => {
+    mgr.create('find');
+    const opts = { caseSensitive: true, regex: false, matchBackground: '#123456', activeMatchBackground: '#654321' };
+    expect(mgr.findNext('find', 'meta', opts)).toBe(true);
+    expect(lastSearch().findNext).toHaveBeenLastCalledWith('meta', {
+      caseSensitive: true,
+      regex: false,
+      decorations: {
+        matchBackground: '#123456',
+        activeMatchBackground: '#654321',
+        matchOverviewRuler: '#123456',
+        activeMatchColorOverviewRuler: '#654321',
+      },
+    });
+    expect(mgr.findPrevious('find', 'meta', opts)).toBe(true);
+    mgr.clearSearch('find');
+    expect(lastSearch().clearDecorations).toHaveBeenCalled();
+  });
+
+  it('终端不存在时安全返回 false', () => {
+    expect(mgr.findNext('missing', 'x', { caseSensitive: false, regex: false, matchBackground: '#000000', activeMatchBackground: '#111111' })).toBe(false);
+  });
+});
+
+describe('清屏', () => {
+  it('写入清屏+回滚序列并滚到底', async () => {
+    mgr.create('clear');
+    expect(mgr.clearAll('clear')).toBe(true);
+    await settle();
+    expect(lastTerm().content).toContain('\x1b[3J\x1b[2J\x1b[H');
+    expect(lastTerm().scrollToBottomCalls).toBe(1);
+  });
+
+  it('清屏同时取消远端未执行的输入', () => {
+    mgr.create('clear-cancel');
+    vi.mocked(sshSendInput).mockClear();
+    expect(mgr.clearAll('clear-cancel')).toBe(true);
+    expect(sshSendInput).toHaveBeenCalledWith('clear-cancel', '\x03');
+  });
+
+  it('调试会话清屏不发送输入', () => {
+    mgr.create('debug-session:clear');
+    vi.mocked(sshSendInput).mockClear();
+    expect(mgr.clearAll('debug-session:clear')).toBe(true);
+    expect(sshSendInput).not.toHaveBeenCalled();
+  });
+
+  it('备用屏幕（vim/htop）清屏不发 Ctrl+C，避免误退出程序', () => {
+    const inst = mgr.create('clear-alt');
+    (inst.terminal as unknown as InstanceType<typeof FakeTerminal>).buffer.active.type = 'alternate';
+    vi.mocked(sshSendInput).mockClear();
+    expect(mgr.clearAll('clear-alt')).toBe(true);
+    expect(sshSendInput).not.toHaveBeenCalled();
+  });
+
+  it('终端不存在时返回 false', () => {
+    expect(mgr.clearAll('missing')).toBe(false);
   });
 });

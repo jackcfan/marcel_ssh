@@ -3,6 +3,7 @@ import { FitAddon } from '@xterm/addon-fit';
 import { SerializeAddon } from '@xterm/addon-serialize';
 import { WebLinksAddon } from '@xterm/addon-web-links';
 import { WebglAddon } from '@xterm/addon-webgl';
+import { SearchAddon } from '@xterm/addon-search';
 import { subscribeTauriEvent, type Unsubscribe } from '@/lib/tauriEvent';
 import { readText } from '@tauri-apps/plugin-clipboard-manager';
 import { sshSendInput, sshResize } from '@/lib/tauri';
@@ -26,6 +27,7 @@ import {
 import { isUsableFitSize } from '@/lib/terminalFitGuard';
 import { useSettingsStore } from '@/stores/settingsStore';
 import { attachClickLocate } from './terminalClickLocate';
+import { terminalSessionLog } from './terminalSessionLog';
 import { DEBUG_SERVER_PROMPT, isDebugSession } from '@/lib/debugServer';
 
 /**
@@ -52,6 +54,7 @@ export interface TerminalInstance {
   terminal: XTerm | null;
   fitAddon: FitAddon | null;
   serializeAddon: SerializeAddon | null;
+  searchAddon: SearchAddon | null;
   container: HTMLDivElement;
   lastResize?: { cols: number; rows: number };
   unlistenOutput?: Unsubscribe;
@@ -80,6 +83,22 @@ export type CopyCallback = (terminal: XTerm) => void;
 export type PasteConfirmState = { text: string; sessionId: string } | null;
 export type PasteConfirmListener = (confirm: PasteConfirmState) => void;
 
+/** 终端右键请求：坐标与当前选区快照交给 React 层渲染菜单。 */
+export interface TerminalContextMenuRequest {
+  sessionId: string;
+  x: number;
+  y: number;
+  hasSelection: boolean;
+}
+
+/** 查找参数：高亮颜色由 React 层按主题给出，管理器只负责映射成 addon 选项。 */
+export interface TerminalFindOptions {
+  caseSensitive: boolean;
+  regex: boolean;
+  matchBackground: string;
+  activeMatchBackground: string;
+}
+
 export interface TerminalAppearance {
   fontSize: number;
   fontFamily: string;
@@ -92,6 +111,7 @@ const FLUSH_TIMEOUT_MS = 1500;
 class TerminalInstanceManager {
   private instances = new Map<string, TerminalInstance>();
   private copyCallback: CopyCallback | null = null;
+  private contextMenuCallback: ((request: TerminalContextMenuRequest) => void) | null = null;
   private pasteConfirm: PasteConfirmState = null;
   private pasteConfirmListeners: PasteConfirmListener[] = [];
   private appearance: TerminalAppearance | null = null;
@@ -99,6 +119,25 @@ class TerminalInstanceManager {
 
   setCopyCallback(callback: CopyCallback | null) {
     this.copyCallback = callback;
+  }
+
+  setContextMenuCallback(callback: ((request: TerminalContextMenuRequest) => void) | null) {
+    this.contextMenuCallback = callback;
+  }
+
+  /** 唯一粘贴入口：菜单「粘贴」与 `Shift+Insert` 共用。多行仍走确认对话框。 */
+  async pasteFromClipboard(sessionId: string): Promise<void> {
+    try {
+      const text = await readText();
+      if (!text) return;
+      if (text.includes('\n') || text.includes('\r')) {
+        this.setPasteConfirm({ text, sessionId });
+      } else {
+        await sshSendInput(sessionId, text);
+      }
+    } catch (err) {
+      console.error('Failed to paste from clipboard:', err);
+    }
   }
 
   getPasteConfirm(): PasteConfirmState {
@@ -158,6 +197,7 @@ class TerminalInstanceManager {
       terminal: null,
       fitAddon: null,
       serializeAddon: null,
+      searchAddon: null,
       container,
       domListeners: [],
       mountDisposers: [],
@@ -182,25 +222,31 @@ class TerminalInstanceManager {
       return instance;
     }
 
-    // Right-click paste
+    // Right-click opens the context menu; it must not paste anymore.
     const handleContextMenu = (e: MouseEvent) => {
       e.preventDefault();
-      readText()
-        .then((text) => {
-          if (!text) return;
-          if (text.includes('\n') || text.includes('\r')) {
-            this.setPasteConfirm({ text, sessionId });
-          } else {
-            return sshSendInput(sessionId, text);
-          }
-        })
-        .catch((err) => {
-          console.error('Failed to paste from clipboard:', err);
-        });
+      this.contextMenuCallback?.({
+        sessionId,
+        x: e.clientX,
+        y: e.clientY,
+        hasSelection: instance.terminal?.hasSelection() ?? false,
+      });
     };
     container.addEventListener('contextmenu', handleContextMenu);
     instance.domListeners.push(() =>
       container.removeEventListener('contextmenu', handleContextMenu),
+    );
+
+    // Native paste (Ctrl+V, middle-click, Shift+Insert's default action) is blocked;
+    // only our explicit Shift+Insert handler is allowed through. Ctrl+V therefore
+    // falls back to xterm's normal ^V control character.
+    const blockNativePaste = (e: ClipboardEvent) => {
+      e.preventDefault();
+      e.stopPropagation();
+    };
+    container.addEventListener('paste', blockNativePaste, true);
+    instance.domListeners.push(() =>
+      container.removeEventListener('paste', blockNativePaste, true),
     );
 
     // SSH output listener。订阅原语的取消函数是**同步**返回的，所以 destroy()
@@ -249,16 +295,19 @@ class TerminalInstanceManager {
 
     const fitAddon = new FitAddon();
     const serializeAddon = new SerializeAddon();
+    const searchAddon = new SearchAddon();
     const webLinksAddon = new WebLinksAddon((_event, uri) => openExternalLink(uri));
 
     terminal.loadAddon(fitAddon);
     terminal.loadAddon(serializeAddon);
+    terminal.loadAddon(searchAddon);
     terminal.loadAddon(webLinksAddon);
     terminal.open(container);
 
     instance.terminal = terminal;
     instance.fitAddon = fitAddon;
     instance.serializeAddon = serializeAddon;
+    instance.searchAddon = searchAddon;
     terminal.options.disableStdin = isDebugSession(sessionId) || instance.stdinDisabled;
 
     // WebGL renderer (GPU); fall back to Canvas 2D if context unavailable.
@@ -301,6 +350,18 @@ class TerminalInstanceManager {
 
     // Windows Ctrl+C copy (only intercept when selection exists, otherwise pass through to SSH)
     terminal.attachCustomKeyEventHandler((event: KeyboardEvent): boolean => {
+      if (
+        event.type === 'keydown' &&
+        event.shiftKey &&
+        !event.ctrlKey &&
+        !event.altKey &&
+        !event.metaKey &&
+        event.key === 'Insert'
+      ) {
+        event.preventDefault();
+        void this.pasteFromClipboard(sessionId);
+        return false;
+      }
       if (
         event.type === 'keydown' &&
         event.ctrlKey &&
@@ -381,6 +442,7 @@ class TerminalInstanceManager {
     instance.terminal = null;
     instance.fitAddon = null;
     instance.serializeAddon = null;
+    instance.searchAddon = null;
     try {
       terminal?.dispose();
     } catch {
@@ -393,6 +455,7 @@ class TerminalInstanceManager {
   /** 收到一段远端输出：醒着就写进 xterm，休眠中就排队。 */
   private deliver(instance: TerminalInstance, text: string) {
     instance.lastActivityAt = Date.now();
+    terminalSessionLog.append(instance.id, text);
     const sleep = instance.sleep;
     if (sleep) {
       sleep.pending.push(text);
@@ -490,6 +553,64 @@ class TerminalInstanceManager {
     if (instance.lastResize?.cols === cols && instance.lastResize?.rows === rows) return;
     instance.lastResize = { cols, rows };
     sshResize(instance.id, cols, rows).catch(() => {});
+  }
+
+  findNext(sessionId: string, term: string, options: TerminalFindOptions): boolean {
+    return this.runFind(sessionId, term, options, 'next');
+  }
+
+  findPrevious(sessionId: string, term: string, options: TerminalFindOptions): boolean {
+    return this.runFind(sessionId, term, options, 'previous');
+  }
+
+  private runFind(
+    sessionId: string,
+    term: string,
+    options: TerminalFindOptions,
+    mode: 'next' | 'previous',
+  ): boolean {
+    const instance = this.instances.get(sessionId);
+    const addon = instance?.searchAddon;
+    if (!instance?.terminal || !addon) return false;
+    const searchOptions = {
+      caseSensitive: options.caseSensitive,
+      regex: options.regex,
+      decorations: {
+        matchBackground: options.matchBackground,
+        activeMatchBackground: options.activeMatchBackground,
+        matchOverviewRuler: options.matchBackground,
+        activeMatchColorOverviewRuler: options.activeMatchBackground,
+      },
+    };
+    return mode === 'next'
+      ? addon.findNext(term, searchOptions)
+      : addon.findPrevious(term, searchOptions);
+  }
+
+  clearSearch(sessionId: string): void {
+    this.instances.get(sessionId)?.searchAddon?.clearDecorations();
+  }
+
+  /**
+   * 本地彻底清屏：ED 3 清回滚、ED 2 清可见屏、光标归位，再把视口滚到底。
+   * 清屏后服务器上的行缓冲区仍保留用户没提交的输入；再按回车就会执行它，
+   * 所以随后发 Ctrl+C 丢弃当前整行并让 shell 重新打印提示符。Ctrl+C 不执行
+   * 任何命令；若当时有程序在跑，会中断它（标准终端语义）。
+   * 调试虚拟会话没有远端，只做本地清屏。
+   */
+  clearAll(sessionId: string): boolean {
+    const terminal = this.instances.get(sessionId)?.terminal;
+    if (!terminal) return false;
+    // 备用屏幕里没有“ shell 未提交行”，Ctrl+C 反而会退出 vim/htop 之类程序。
+    const inAlternateScreen = terminal.buffer.active.type !== 'normal';
+    terminal.write('\x1b[3J\x1b[2J\x1b[H');
+    terminal.scrollToBottom();
+    if (!isDebugSession(sessionId) && !inAlternateScreen) {
+      sshSendInput(sessionId, '\x03').catch((err) => {
+        console.error('Failed to cancel pending input after clear:', err);
+      });
+    }
+    return true;
   }
 
   /**
@@ -678,6 +799,8 @@ class TerminalInstanceManager {
     const instance = this.instances.get(sessionId);
     if (!instance) return;
 
+    void terminalSessionLog.dispose(sessionId);
+
     for (const off of instance.domListeners) {
       try {
         off();
@@ -717,6 +840,7 @@ class TerminalInstanceManager {
     const instance = this.instances.get(sessionId);
     if (!instance) return;
     instance.lastActivityAt = Date.now();
+    terminalSessionLog.append(sessionId, text);
     if (instance.sleep) {
       instance.sleep.pending.push(text);
       return;

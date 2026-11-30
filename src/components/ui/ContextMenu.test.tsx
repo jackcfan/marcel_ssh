@@ -70,3 +70,46 @@ describe('ContextMenu 版式', () => {
     }
   });
 });
+
+describe('ContextMenu 扩展项', () => {
+  it('禁用项不触发 onClick，也不关闭菜单', async () => {
+    const onClick = vi.fn();
+    const onClose = vi.fn();
+    await render({ onClose, items: [{ label: '复制', onClick, disabled: true }] });
+    const button = buttons()[0];
+    expect(button.disabled).toBe(true);
+    button.click();
+    expect(onClick).not.toHaveBeenCalled();
+    expect(onClose).not.toHaveBeenCalled();
+  });
+
+  it('渲染右侧快捷键提示', async () => {
+    await render({ items: [{ label: '粘贴', shortcut: 'Shift+Insert', onClick: vi.fn() }] });
+    expect(buttons()[0].textContent).toContain('Shift+Insert');
+  });
+
+  it('带 children 的项点击不关闭根菜单，而是展开二级菜单', async () => {
+    const onClose = vi.fn();
+    const childClick = vi.fn();
+    await render({
+      onClose,
+      items: [{
+        label: '日志',
+        onClick: vi.fn(),
+        children: [{ label: '启动', onClick: childClick }],
+      }],
+    });
+    await act(async () => {
+      buttons()[0].click();
+    });
+    expect(onClose).not.toHaveBeenCalled();
+    const menus = document.body.querySelectorAll('[role="menu"]');
+    expect(menus.length).toBe(2);
+    const child = Array.from(menus[1].querySelectorAll('button')).find((b) => b.textContent?.includes('启动'))!;
+    await act(async () => {
+      child.click();
+    });
+    expect(childClick).toHaveBeenCalledTimes(1);
+    expect(onClose).toHaveBeenCalledTimes(1);
+  });
+});

@@ -41,6 +41,7 @@
     "fs:allow-exists",
     "fs:allow-stat",
     "fs:allow-read-dir",
+    { "identifier": "fs:allow-write-text-file", "allow": [{ "path": "**" }] },
     "opener:default"
   ]
 }

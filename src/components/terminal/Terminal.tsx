@@ -1,5 +1,6 @@
 import { useRef, useEffect, useLayoutEffect, useState, useMemo } from 'react';
-import { sshSendInput } from '@/lib/tauri';
+import type { Terminal as XTerm } from '@xterm/xterm';
+import { revealLocalPath, sshSendInput } from '@/lib/tauri';
 import { BOTTOM_TABS, DEFAULT_TERMINAL_COLORS, type BottomTab } from '@/lib/constants';
 import { buildTerminalFontFamily } from '@/lib/terminalFont';
 import { useSettingsStore } from '@/stores/settingsStore';
@@ -16,7 +17,22 @@ import PluginWebviewSlot from '@/plugins/PluginWebviewSlot';
 import { usePluginStore } from '@/stores/pluginStore';
 import { useClipboardHandler } from '@/hooks/useClipboardHandler';
 import { useTerminalBottomPanel } from './useTerminalBottomPanel';
-import { terminalInstanceManager } from './TerminalInstanceManager';
+import TerminalContextMenu from './TerminalContextMenu';
+import TerminalFindPanel, {
+  findDecorationColors,
+  type FindDirection,
+} from './TerminalFindPanel';
+import ClearScreenConfirmDialog from './ClearScreenConfirmDialog';
+import {
+  terminalSessionLog,
+  buildLogFileName,
+  type TerminalLogState,
+} from './terminalSessionLog';
+import {
+  terminalInstanceManager,
+  type TerminalContextMenuRequest,
+} from './TerminalInstanceManager';
+import { useConnectionStore } from '@/stores/connectionStore';
 import {
   PanelTransition,
   PANEL_TRANSITION_EASING,
@@ -36,6 +52,22 @@ export default function Terminal() {
   const wrapperRef = useRef<HTMLDivElement>(null);
   const [activeInstanceId, setActiveInstanceId] = useState<string | null>(null);
   const [pasteConfirm, setPasteConfirm] = useState(() => terminalInstanceManager.getPasteConfirm());
+  const [contextMenu, setContextMenu] = useState<{
+    request: TerminalContextMenuRequest;
+    logState: TerminalLogState;
+  } | null>(null);
+  const [clearConfirmSessionId, setClearConfirmSessionId] = useState<string | null>(null);
+  const [findOpen, setFindOpen] = useState(false);
+  const [findSessionId, setFindSessionId] = useState<string | null>(null);
+  const [findTerm, setFindTerm] = useState('');
+  const [findDirection, setFindDirection] = useState<FindDirection>('down');
+  const [findCaseSensitive, setFindCaseSensitive] = useState(false);
+  const [findRegex, setFindRegex] = useState(false);
+  const [findError, setFindError] = useState<string | null>(null);
+  const [findPosition, setFindPosition] = useState(() => ({
+    x: Math.max(8, window.innerWidth - 340),
+    y: 96,
+  }));
   const fitFrameRef = useRef<number | null>(null);
   const activeInstanceIdRef = useRef<string | null>(null);
   const lastWrapperSizeRef = useRef<{ width: number; height: number } | null>(null);
@@ -101,15 +133,38 @@ export default function Terminal() {
     terminalInstanceManager.setCopyCallback((terminal) => {
       handleCopy(terminal);
     });
+    terminalInstanceManager.setContextMenuCallback((request) => {
+      setContextMenu({ request, logState: terminalSessionLog.getState(request.sessionId) });
+    });
     return () => {
       unsubscribePasteConfirm();
       terminalInstanceManager.setCopyCallback(null);
+      terminalInstanceManager.setContextMenuCallback(null);
     };
   }, [handleCopy]);
 
   useEffect(() => {
     activeInstanceIdRef.current = activeInstanceId;
   }, [activeInstanceId]);
+
+  // 切走会话时关闭查找并清掉旧会话的高亮，别把关键词套到新终端上。
+  useEffect(() => {
+    if (findSessionId && findSessionId !== activeSessionId) {
+      terminalInstanceManager.clearSearch(findSessionId);
+      setFindOpen(false);
+      setFindSessionId(null);
+      setFindError(null);
+    }
+  }, [activeSessionId, findSessionId]);
+
+  // 异常退出前尽量把日志缓冲写出去（正常停止/关闭会话会自行 flush）。
+  useEffect(() => {
+    const onBeforeUnload = () => {
+      void terminalSessionLog.flushAll();
+    };
+    window.addEventListener('beforeunload', onBeforeUnload);
+    return () => window.removeEventListener('beforeunload', onBeforeUnload);
+  }, []);
 
   // 底栏展开 / 收起：把整个 200ms 过渡期的 fit 收敛成一次，并让文字位移保持平滑
   // （原理见 terminalPanelTransition.ts）。布局 effect：必须在浏览器画第一帧之前
@@ -303,6 +358,131 @@ export default function Terminal() {
     }
   }, [fontSize, fontFamily, terminalColors, activeInstanceId]);
 
+  const logBaseName = (sessionId: string) => {
+    const session = useSessionStore.getState().sessions[sessionId];
+    const connection = useConnectionStore
+      .getState()
+      .connections.find((c) => c.id === session?.connectionId);
+    return session?.title?.trim() || connection?.name || 'session';
+  };
+
+  const runMenuAction = (fn: (terminal: XTerm, sessionId: string) => void) => {
+    const sessionId = contextMenu?.request.sessionId;
+    if (!sessionId) return;
+    const terminal = terminalInstanceManager.get(sessionId)?.terminal;
+    if (!terminal) return;
+    fn(terminal, sessionId);
+    terminal.focus();
+  };
+
+  const handleMenuCopy = () =>
+    runMenuAction((terminal) => {
+      if (terminal.hasSelection()) void handleCopy(terminal);
+    });
+
+  const handleMenuPaste = () => {
+    const sessionId = contextMenu?.request.sessionId;
+    if (!sessionId) return;
+    void terminalInstanceManager.pasteFromClipboard(sessionId);
+    terminalInstanceManager.get(sessionId)?.terminal?.focus();
+  };
+
+  const handleMenuSelectAll = () => runMenuAction((terminal) => terminal.selectAll());
+
+  const handleMenuSelectScreen = () =>
+    runMenuAction((terminal) => {
+      const buffer = terminal.buffer.active;
+      terminal.selectLines(buffer.viewportY, buffer.viewportY + terminal.rows - 1);
+    });
+
+  const handleMenuFind = () => {
+    const sessionId = contextMenu?.request.sessionId;
+    if (!sessionId) return;
+    setFindSessionId(sessionId);
+    setFindOpen(true);
+  };
+
+  const handleMenuSendBreak = () =>
+    runMenuAction((_terminal, sessionId) => {
+      void sshSendInput(sessionId, '\x03');
+    });
+
+  const handleMenuClearScreen = () => {
+    const sessionId = contextMenu?.request.sessionId;
+    if (sessionId) setClearConfirmSessionId(sessionId);
+  };
+
+  const handleClearConfirm = () => {
+    if (!clearConfirmSessionId) return;
+    terminalInstanceManager.clearAll(clearConfirmSessionId);
+    terminalInstanceManager.get(clearConfirmSessionId)?.terminal?.focus();
+    setClearConfirmSessionId(null);
+  };
+
+  const handleClearCancel = () => {
+    if (clearConfirmSessionId) {
+      terminalInstanceManager.get(clearConfirmSessionId)?.terminal?.focus();
+    }
+    setClearConfirmSessionId(null);
+  };
+
+  const handleMenuLogStart = () => {
+    const sessionId = contextMenu?.request.sessionId;
+    if (!sessionId) return;
+    void terminalSessionLog.start(sessionId, buildLogFileName(logBaseName(sessionId), new Date()));
+  };
+  const handleMenuLogStop = () => {
+    const sessionId = contextMenu?.request.sessionId;
+    if (sessionId) void terminalSessionLog.stop(sessionId);
+  };
+  const handleMenuLogPause = () => {
+    const sessionId = contextMenu?.request.sessionId;
+    if (sessionId) terminalSessionLog.pause(sessionId);
+  };
+  const handleMenuLogResume = () => {
+    const sessionId = contextMenu?.request.sessionId;
+    if (sessionId) terminalSessionLog.resume(sessionId);
+  };
+  const handleOpenLogFolder = () => {
+    const sessionId = contextMenu?.request.sessionId;
+    if (!sessionId) return;
+    const path = terminalSessionLog.getState(sessionId).path;
+    if (path) void revealLocalPath(path).catch(console.error);
+  };
+
+  const runFind = (direction: FindDirection) => {
+    const sessionId = findSessionId;
+    if (!sessionId) return;
+    if (!findTerm) {
+      terminalInstanceManager.clearSearch(sessionId);
+      return;
+    }
+    if (findRegex) {
+      try {
+        new RegExp(findTerm, findCaseSensitive ? '' : 'i');
+      } catch {
+        setFindError('正则表达式无效');
+        return;
+      }
+    }
+    setFindError(null);
+    const colors = findDecorationColors(terminalColors.background ?? '#000000');
+    const options = { caseSensitive: findCaseSensitive, regex: findRegex, ...colors };
+    if (direction === 'down') {
+      terminalInstanceManager.findNext(sessionId, findTerm, options);
+    } else {
+      terminalInstanceManager.findPrevious(sessionId, findTerm, options);
+    }
+  };
+
+  const closeFind = () => {
+    if (findSessionId) terminalInstanceManager.clearSearch(findSessionId);
+    setFindOpen(false);
+    setFindSessionId(null);
+    setFindError(null);
+    terminalInstanceManager.get(activeSessionId ?? '')?.terminal?.focus();
+  };
+
   const hasSessions = Object.keys(sessions).length > 0;
 
   return (
@@ -310,6 +490,26 @@ export default function Terminal() {
       {/* overflow-hidden：过渡期间终端内容带着位移，不能越过终端区盖住正在滑动的面板 */}
       <div className="relative flex-1 min-h-0 overflow-hidden">
         <div ref={wrapperRef} className="absolute inset-0" />
+        {findOpen && (
+          <TerminalFindPanel
+            term={findTerm}
+            direction={findDirection}
+            caseSensitive={findCaseSensitive}
+            regex={findRegex}
+            error={findError}
+            position={findPosition}
+            onPositionChange={setFindPosition}
+            onTermChange={(value) => {
+              setFindTerm(value);
+              setFindError(null);
+            }}
+            onDirectionChange={setFindDirection}
+            onCaseSensitiveChange={setFindCaseSensitive}
+            onRegexChange={setFindRegex}
+            onFind={runFind}
+            onClose={closeFind}
+          />
+        )}
         <TerminalZoomHint />
         {!hasSessions && (
           <div className="absolute inset-0 flex items-center justify-center bg-surface/95 z-10">
@@ -378,6 +578,32 @@ export default function Terminal() {
           <BottomTabBar activeTab={activeTab} onTabChange={setActiveTab} tabs={allTabs} />
         </div>
       )}
+
+      {contextMenu && (
+        <TerminalContextMenu
+          request={contextMenu.request}
+          logState={contextMenu.logState}
+          onClose={() => setContextMenu(null)}
+          onCopy={handleMenuCopy}
+          onPaste={handleMenuPaste}
+          onSelectAll={handleMenuSelectAll}
+          onSelectScreen={handleMenuSelectScreen}
+          onFind={handleMenuFind}
+          onSendBreak={handleMenuSendBreak}
+          onClearScreen={handleMenuClearScreen}
+          onLogStart={handleMenuLogStart}
+          onLogStop={handleMenuLogStop}
+          onLogPause={handleMenuLogPause}
+          onLogResume={handleMenuLogResume}
+          onOpenLogFolder={handleOpenLogFolder}
+        />
+      )}
+
+      <ClearScreenConfirmDialog
+        open={clearConfirmSessionId !== null}
+        onCancel={handleClearCancel}
+        onConfirm={handleClearConfirm}
+      />
 
       {/* Paste confirmation dialog for multi-line content */}
       {pasteConfirm && (
