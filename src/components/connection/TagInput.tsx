@@ -31,7 +31,7 @@ export default function TagInput({ value, onChange }: Props) {
       <label className="block text-meta font-medium text-fg-secondary mb-1">
         标签（可选）
       </label>
-      <div className="flex flex-wrap items-center gap-2 rounded-xl border border-field-edge px-3 py-2">
+      <div className="field-shell flex min-h-9 flex-wrap items-center gap-2 rounded-lg px-3 py-1.5">
         {value.map((tag) => (
           <span
             key={tag}

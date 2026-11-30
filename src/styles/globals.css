@@ -159,6 +159,23 @@ html[data-marcel-platform='mobile'] {
   }
 }
 
+/* 复合输入槽（如标签 chip 的外框）：把外框的描边做成与 `field` 完全相同的聚焦态。
+   里面的真实输入框用 bg-transparent + outline-none，焦点样式统一由外框表现。 */
+@utility field-shell {
+  background-color: var(--color-field);
+  border: 1px solid var(--color-field-edge);
+  transition-property: background-color, border-color, box-shadow;
+  transition-duration: 120ms;
+  transition-timing-function: var(--ease-standard);
+  &:hover:not(:focus-within) {
+    border-color: var(--color-field-edge-hover);
+  }
+  &:focus-within {
+    border-color: color-mix(in oklab, var(--color-indigo-500) 85%, transparent);
+    box-shadow: 0 0 0 3px color-mix(in oklab, var(--color-indigo-500) 22%, transparent);
+  }
+}
+
 /* 可按压：按下即时轻缩、不回弹（弹性只留给拖拽甩动这类有惯性的手势） */
 @utility pressable {
   transition-property: transform, background-color, color, border-color, opacity;
