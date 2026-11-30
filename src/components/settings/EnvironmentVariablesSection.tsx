@@ -1,4 +1,4 @@
-import { useState } from 'react';
+import { useEffect, useState } from 'react';
 import type { EnvironmentVariable } from '@/lib/types';
 import * as tauri from '@/lib/tauri';
 import Button from '@/components/ui/Button';
@@ -23,6 +23,42 @@ export function EnvironmentVariablesSection() {
   const [editorOpen, setEditorOpen] = useState(false);
   const [editingIndex, setEditingIndex] = useState<number | null>(null);
 
+  /**
+   * 每个加密变量在本机钥匙串里有没有值。
+   *
+   * 「加密」只是标志，值可能因为跨设备同步后还没在这台设备填过而不存在——此时表格
+   * 应显示空，而不是星号。只问有无（`has_env_var_value`），值本身永远不回传前端。
+   */
+  const [hasSecretValue, setHasSecretValue] = useState<Record<string, boolean>>({});
+  /** 保存 / 删除后自增，强制重新问一遍上面那张表。 */
+  const [presenceRevision, setPresenceRevision] = useState(0);
+
+  const encryptedKeysSignature = vars
+    .filter((v) => v.encrypted && v.key)
+    .map((v) => v.key)
+    .join('\u0000');
+
+  useEffect(() => {
+    const keys = encryptedKeysSignature ? encryptedKeysSignature.split('\u0000') : [];
+    if (keys.length === 0) {
+      setHasSecretValue({});
+      return;
+    }
+    let cancelled = false;
+    void (async () => {
+      const entries = await Promise.all(
+        keys.map(
+          async (key) =>
+            [key, await tauri.hasEnvVarValue(key).catch(() => false)] as const,
+        ),
+      );
+      if (!cancelled) setHasSecretValue(Object.fromEntries(entries));
+    })();
+    return () => {
+      cancelled = true;
+    };
+  }, [encryptedKeysSignature, presenceRevision]);
+
   const write = (next: EnvironmentVariable[]) => update({ environmentVariables: next });
 
   const openCreate = () => {
@@ -40,6 +76,7 @@ export function EnvironmentVariablesSection() {
       await tauri.deleteEnvVarValue(v.key).catch(() => {});
     }
     write(vars.filter((x) => x.key !== v.key));
+    setPresenceRevision((n) => n + 1);
   };
 
   const save = async (draft: EnvironmentVariable, secretValue: string) => {
@@ -60,6 +97,8 @@ export function EnvironmentVariablesSection() {
     }
     setEditorOpen(false);
     setEditingIndex(null);
+    // 这次可能刚写 / 删了钥匙串里的值：重新问一遍，表格才能准确显示星号或空。
+    setPresenceRevision((n) => n + 1);
   };
 
   return (
@@ -86,7 +125,11 @@ export function EnvironmentVariablesSection() {
               <tr key={i} className="border-b border-edge-subtle">
                 <td className="px-3 py-2.5 font-mono text-fg break-all">{v.key}</td>
                 <td className="px-3 py-2.5 text-fg-secondary break-all">
-                  {v.encrypted ? '********' : (v.value ?? '')}
+                  {v.encrypted
+                    ? hasSecretValue[v.key]
+                      ? '********'
+                      : ''
+                    : (v.value ?? '')}
                 </td>
                 <td className="px-3 py-2.5 text-fg-secondary">{v.encrypted ? '是' : '否'}</td>
                 <td className="px-3 py-2.5 text-fg-secondary break-all">{v.remark ?? ''}</td>
