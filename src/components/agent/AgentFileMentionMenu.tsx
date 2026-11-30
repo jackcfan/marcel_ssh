@@ -1,3 +1,4 @@
+import { useEffect, useRef } from 'react';
 import type { SftpFileEntry } from '@/lib/types';
 import { useAnimatedPresence } from '@/hooks/useAnimatedPresence';
 
@@ -28,6 +29,15 @@ export default function AgentFileMentionMenu({
   onPick,
 }: AgentFileMentionMenuProps): JSX.Element | null {
   const presence = useAnimatedPresence(open);
+  const listRef = useRef<HTMLDivElement>(null);
+
+  // 高亮项跟随键盘滚动到可视区：候选项超过 max-h 后，↑/↓ 不能让选中项跑出列表。
+  useEffect(() => {
+    const active = listRef.current?.querySelector<HTMLElement>(
+      `[data-active-index="${activeIndex}"]`,
+    );
+    active?.scrollIntoView?.({ block: 'nearest' });
+  }, [activeIndex, entries]);
 
   if (!presence.mounted) return null;
 
@@ -43,7 +53,7 @@ export default function AgentFileMentionMenu({
       <div className="px-3 pt-2.5 pb-1 text-caption text-fg-tertiary">
         目录 {dir ?? '/'}
       </div>
-      <div role="listbox" className="max-h-72 overflow-y-auto overscroll-contain p-1">
+      <div ref={listRef} role="listbox" className="max-h-72 overflow-y-auto overscroll-contain p-1">
         {error ? (
           <div className="px-3 py-3 text-meta text-fg-tertiary">{error}</div>
         ) : (
@@ -51,6 +61,7 @@ export default function AgentFileMentionMenu({
             <div
               key={`${entry.name}-${index}`}
               data-testid="agent-file-mention-item"
+              data-active-index={index}
               role="option"
               aria-selected={index === activeIndex}
               onMouseEnter={() => onHover(index)}
@@ -59,7 +70,7 @@ export default function AgentFileMentionMenu({
                 index === activeIndex ? 'bg-fill' : ''
               }`}
             >
-              <span className="truncate" title={entry.name}>
+              <span className="block truncate" title={entry.name}>
                 {entry.name}
                 {entry.is_dir ? '/' : ''}
               </span>

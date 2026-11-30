@@ -13,8 +13,11 @@ const entry = (name: string, is_dir = false): SftpFileEntry => ({
 
 let host: HTMLDivElement;
 let root: Root;
+const scrollIntoView = vi.fn();
 
 beforeEach(() => {
+  scrollIntoView.mockClear();
+  Element.prototype.scrollIntoView = scrollIntoView as unknown as typeof Element.prototype.scrollIntoView;
   host = document.createElement('div');
   document.body.appendChild(host);
   root = createRoot(host);
@@ -59,6 +62,20 @@ describe('AgentFileMentionMenu', () => {
     });
     expect(onHover).toHaveBeenCalledWith(1);
     expect(onPick).toHaveBeenCalledWith(1);
+  });
+
+  it('scrolls the active row into view when the highlight moves', () => {
+    const many = Array.from({ length: 20 }, (_, i) => entry(`file-${i}`));
+    act(() => root.render(
+      <AgentFileMentionMenu open dir="/" entries={many} activeIndex={0}
+        error={null} onHover={() => {}} onPick={() => {}} />,
+    ));
+    scrollIntoView.mockClear();
+    act(() => root.render(
+      <AgentFileMentionMenu open dir="/" entries={many} activeIndex={7}
+        error={null} onHover={() => {}} onPick={() => {}} />,
+    ));
+    expect(scrollIntoView).toHaveBeenCalledWith({ block: 'nearest' });
   });
 
   it('shows an error line when listing failed', () => {

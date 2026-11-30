@@ -174,6 +174,12 @@ export function AgentComposer({
               e.preventDefault();
               return;
             }
+            // 输入框内的 Tab 不离开：没有补全目标时也保持焦点（Shift+Tab 仍可反向移出）。
+            // IME 组合中不拦截，Tab 仍交给输入法选择候选。
+            if (e.key === 'Tab' && !e.shiftKey && !e.nativeEvent.isComposing) {
+              e.preventDefault();
+              return;
+            }
             onKeyDown(e);
           }}
           onDraftChange={mention.onDraftChange}

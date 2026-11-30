@@ -152,4 +152,22 @@ describe('AgentComposer @ mention wiring', () => {
     expect(onKeyDown).toHaveBeenCalledTimes(1);
     expect(useAgentDraftStore.getState().getDraft('conv:c1').text).toBe('@/no-such');
   });
+
+  it('keeps focus in the textarea on Tab when no mention is active', async () => {
+    await type('普通文本');
+    const tab = new KeyboardEvent('keydown', { key: 'Tab', bubbles: true, cancelable: true });
+    act(() => { textarea.dispatchEvent(tab); });
+    expect(tab.defaultPrevented).toBe(true);
+    expect(onKeyDown).not.toHaveBeenCalled();
+
+    const shiftTab = new KeyboardEvent('keydown', {
+      key: 'Tab',
+      shiftKey: true,
+      bubbles: true,
+      cancelable: true,
+    });
+    act(() => { textarea.dispatchEvent(shiftTab); });
+    expect(shiftTab.defaultPrevented).toBe(false);
+    expect(onKeyDown).toHaveBeenCalledTimes(1);
+  });
 });
