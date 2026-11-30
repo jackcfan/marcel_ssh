@@ -1,0 +1,133 @@
+import { describe, expect, it } from 'vitest';
+import type { SftpFileEntry } from '@/lib/types';
+import {
+  buildMentionInsertion,
+  extractMentionToken,
+  filterMentionEntries,
+  resolveMentionTarget,
+} from './fileMention';
+
+const entry = (name: string, is_dir = false): SftpFileEntry => ({
+  name,
+  is_dir,
+  is_file: !is_dir,
+  is_symlink: false,
+  size: 0,
+  mode: 0o644,
+});
+
+describe('extractMentionToken', () => {
+  it('finds a token after whitespace and uses the typed part before the caret', () => {
+    expect(extractMentionToken('hello @var/lo', 13)).toEqual({
+      start: 6,
+      end: 13,
+      typed: 'var/lo',
+    });
+  });
+
+  it('ignores email-like @ and @ not at a word boundary', () => {
+    expect(extractMentionToken('a@b', 3)).toBeNull();
+    expect(extractMentionToken('x@y z', 3)).toBeNull();
+  });
+
+  it('accepts a bare @ and a token at the start of the line', () => {
+    expect(extractMentionToken('@', 1)).toEqual({ start: 0, end: 1, typed: '' });
+    expect(extractMentionToken('@etc', 4)).toEqual({ start: 0, end: 4, typed: 'etc' });
+  });
+
+  it('replaces the whole token when the caret sits inside it', () => {
+    expect(extractMentionToken('@a/b c', 3)).toEqual({ start: 0, end: 4, typed: 'a/' });
+  });
+});
+
+describe('resolveMentionTarget', () => {
+  it('resolves relative segments against the base directory', () => {
+    expect(resolveMentionTarget('var/log', '/home/u', '/home/u')).toEqual({
+      dir: '/home/u/var',
+      prefix: 'log',
+    });
+    expect(resolveMentionTarget('', '/home/u', '/home/u')).toEqual({
+      dir: '/home/u',
+      prefix: '',
+    });
+    expect(resolveMentionTarget('var/', '/home/u', '/home/u')).toEqual({
+      dir: '/home/u/var',
+      prefix: '',
+    });
+  });
+
+  it('resolves absolute and home-relative inputs', () => {
+    expect(resolveMentionTarget('/etc/ng', '/home/u', '/home/u')).toEqual({
+      dir: '/etc',
+      prefix: 'ng',
+    });
+    expect(resolveMentionTarget('/', '/home/u', '/home/u')).toEqual({ dir: '/', prefix: '' });
+    expect(resolveMentionTarget('~/conf', '/home/u', '/home/u')).toEqual({
+      dir: '/home/u',
+      prefix: 'conf',
+    });
+    expect(resolveMentionTarget('~', '/home/u', '/home/u')).toEqual({ dir: '/home/u', prefix: '' });
+  });
+
+  it('returns null for ~ when the home directory is unknown', () => {
+    expect(resolveMentionTarget('~/conf', '/', null)).toBeNull();
+  });
+
+  it('normalizes . and .. without escaping the root', () => {
+    expect(resolveMentionTarget('../et', '/home/u/proj', '/home/u')).toEqual({
+      dir: '/home/u',
+      prefix: 'et',
+    });
+    expect(resolveMentionTarget('../../../../x', '/home/u', '/home/u')).toEqual({
+      dir: '/',
+      prefix: 'x',
+    });
+    expect(resolveMentionTarget('/a/./b/../c', '/', '/')).toEqual({ dir: '/a', prefix: 'c' });
+  });
+});
+
+describe('filterMentionEntries', () => {
+  it('puts directories first, sorts by name, and filters by case-sensitive prefix', () => {
+    const entries = [entry('b.txt'), entry('a.txt'), entry('zdir', true), entry('adir', true), entry('Abc')];
+    expect(filterMentionEntries(entries, 'a').map((e) => e.name)).toEqual(['adir', 'a.txt']);
+    expect(filterMentionEntries(entries, '').map((e) => e.name)).toEqual([
+      'adir', 'zdir', 'Abc', 'a.txt', 'b.txt',
+    ]);
+  });
+
+  it('hides dotfiles unless the prefix starts with a dot', () => {
+    const entries = [entry('.env'), entry('.git', true), entry('app.log')];
+    expect(filterMentionEntries(entries, '').map((e) => e.name)).toEqual(['app.log']);
+    expect(filterMentionEntries(entries, '.').map((e) => e.name)).toEqual(['.git', '.env']);
+  });
+});
+
+describe('buildMentionInsertion', () => {
+  const token = { start: 4, end: 8, typed: 'old' };
+
+  it('completes directories with a trailing slash and keeps the panel open', () => {
+    expect(buildMentionInsertion('abc @old rest', token, '/etc', {
+      name: 'nginx', is_dir: true,
+    })).toEqual({
+      text: 'abc @/etc/nginx/ rest',
+      caret: 16,
+      keepOpen: true,
+    });
+  });
+
+  it('completes files with an absolute path and a trailing space', () => {
+    expect(buildMentionInsertion('@old', { start: 0, end: 4, typed: 'old' }, '/etc', {
+      name: 'nginx.conf', is_dir: false,
+    })).toEqual({
+      text: '@/etc/nginx.conf ',
+      caret: 17,
+      keepOpen: false,
+    });
+  });
+
+  it('joins the root directory without a double slash and keeps spaces verbatim', () => {
+    expect(buildMentionInsertion('@x', { start: 0, end: 2, typed: 'x' }, '/', {
+      name: 'my file.txt', is_dir: false,
+    }).text).toBe('@/my file.txt ');
+  });
+});
