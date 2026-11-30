@@ -37,6 +37,8 @@ const native = vi.hoisted(() => ({
   startTask: vi.fn(),
   truncate: vi.fn(),
   getConnections: vi.fn(),
+  listDir: vi.fn().mockResolvedValue([]),
+  homeDir: vi.fn().mockResolvedValue('/home/u'),
   listen: vi.fn(),
 }));
 
@@ -52,6 +54,8 @@ vi.mock("@/lib/tauri", () => ({
   agentStartTask: native.startTask,
   agentTruncateConversation: native.truncate,
   getConnections: native.getConnections,
+  sftpListDir: native.listDir,
+  sftpHomeDir: native.homeDir,
 }));
 vi.mock("@tauri-apps/plugin-dialog", () => ({ open: native.open }));
 vi.mock("@tauri-apps/api/event", () => ({ listen: native.listen }));

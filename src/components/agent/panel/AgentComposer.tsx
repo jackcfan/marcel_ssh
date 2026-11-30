@@ -6,6 +6,8 @@ import { AgentDraft, AgentTextarea } from "../AgentDraft";
 import AgentCommandMenu, {
   type AgentCommandMenuHandle,
 } from "../AgentCommandMenu";
+import AgentFileMentionMenu from "../AgentFileMentionMenu";
+import { useAgentFileMention } from "@/hooks/useAgentFileMention";
 import { ReasoningEffortPicker } from "../ReasoningEffortPicker";
 import { notifyInputTyping } from "./inputActivity";
 import type { AgentAttachments } from "@/hooks/useAgentAttachments";
@@ -26,6 +28,10 @@ type AgentComposerProps = {
   canInteract: boolean;
   /** activeSession?.status —— 占位文案按连接状态降级。 */
   activeSessionStatus: SessionStatus | undefined;
+  /** 当前 SSH 会话 id —— `@` 补全据此列举远端目录、解析家目录。 */
+  sessionId: string | null;
+  /** 目录记忆的键（配置档 id），用于打开 `@` 时从文件管理器上次目录起步。 */
+  connectionKey: string | null;
   commandMenuOpen: boolean;
   commandMenuRef: React.RefObject<AgentCommandMenuHandle>;
   /** 输入框 ref：发送失败回焦、插入技能、撤回回填都要聚焦它（父级持有）。 */
@@ -62,6 +68,8 @@ export function AgentComposer({
   isCompacting,
   canInteract,
   activeSessionStatus,
+  sessionId,
+  connectionKey,
   commandMenuOpen,
   commandMenuRef,
   inputRef,
@@ -92,6 +100,14 @@ export function AgentComposer({
   const forceReasoningEffortPicker = useDebugStore(
     (s) => s.forceReasoningEffortPicker,
   );
+  const mention = useAgentFileMention({
+    draftKey: attachments.draftKey,
+    sessionId,
+    connectionKey,
+    canInteract,
+    inputRef,
+    setInput,
+  });
 
   return (
     <AgentDraft draftKey={attachments.draftKey}>{(input) => {
@@ -140,6 +156,16 @@ export function AgentComposer({
           onClear={onClear}
           onClose={() => setInput("")}
         />
+        {/* `@` 远端路径候选：与 `/` 面板同为绝对定位，实际互斥 */}
+        <AgentFileMentionMenu
+          open={mention.open}
+          dir={mention.dir}
+          entries={mention.entries}
+          activeIndex={mention.activeIndex}
+          error={mention.error}
+          onHover={mention.setActiveIndex}
+          onPick={mention.pick}
+        />
         {/* Input field — 顶部整行，操作工具条移至下方 */}
         <AgentTextarea
           draftKey={attachments.draftKey}
@@ -147,7 +173,17 @@ export function AgentComposer({
           rows={3}
           maxHeight={96}
           onTyping={notifyInputTyping}
-          onKeyDown={onKeyDown}
+          onKeyDown={(e) => {
+            if (mention.handleKeyDown(e)) {
+              e.preventDefault();
+              return;
+            }
+            onKeyDown(e);
+          }}
+          onDraftChange={mention.onDraftChange}
+          onSelect={mention.syncCaret}
+          onClick={mention.syncCaret}
+          onKeyUp={mention.syncCaret}
           onPaste={handlePaste}
           placeholder={
             activeSessionStatus === "connecting"

@@ -38,6 +38,8 @@ vi.mock('@/lib/tauri', () => ({
   agentTruncateConversation: vi.fn().mockResolvedValue({
     deletedMessages: 4, planAdjusted: false, plan: null, planTaskId: null,
   }),
+  sftpListDir: vi.fn().mockResolvedValue([]),
+  sftpHomeDir: vi.fn().mockResolvedValue('/home/u'),
 }));
 vi.mock('@tauri-apps/plugin-clipboard-manager', () => ({ writeText: vi.fn().mockResolvedValue(undefined) }));
 vi.mock('@/stores/sessionStore', async () => {
