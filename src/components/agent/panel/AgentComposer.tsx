@@ -28,10 +28,8 @@ type AgentComposerProps = {
   canInteract: boolean;
   /** activeSession?.status —— 占位文案按连接状态降级。 */
   activeSessionStatus: SessionStatus | undefined;
-  /** 当前 SSH 会话 id —— `@` 补全据此列举远端目录、解析家目录。 */
+  /** 当前 SSH 会话 id —— `@` 补全据此列举远端目录。 */
   sessionId: string | null;
-  /** 目录记忆的键（配置档 id），用于打开 `@` 时从文件管理器上次目录起步。 */
-  connectionKey: string | null;
   commandMenuOpen: boolean;
   commandMenuRef: React.RefObject<AgentCommandMenuHandle>;
   /** 输入框 ref：发送失败回焦、插入技能、撤回回填都要聚焦它（父级持有）。 */
@@ -69,7 +67,6 @@ export function AgentComposer({
   canInteract,
   activeSessionStatus,
   sessionId,
-  connectionKey,
   commandMenuOpen,
   commandMenuRef,
   inputRef,
@@ -103,7 +100,6 @@ export function AgentComposer({
   const mention = useAgentFileMention({
     draftKey: attachments.draftKey,
     sessionId,
-    connectionKey,
     canInteract,
     inputRef,
     setInput,

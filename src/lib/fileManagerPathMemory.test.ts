@@ -3,7 +3,6 @@ import { beforeEach, describe, expect, it, vi } from 'vitest';
 import {
   FILE_MANAGER_PATH_MEMORY_STORAGE_KEY,
   loadRememberedPath,
-  lookupRememberedPath,
   readPathMemory,
   rememberPath,
   resolveRememberedPath,
@@ -142,15 +141,4 @@ describe('rememberPath / loadRememberedPath', () => {
     expect(() => rememberPath('a', '/x')).not.toThrow();
     expect(loadRememberedPath('a', { fileManagerPath: '/legacy' })).toBe('/legacy');
   });
-});
-
-it('lookupRememberedPath returns null when nothing is remembered', () => {
-  localStorage.clear();
-  expect(lookupRememberedPath(null, {})).toBeNull();
-});
-it('lookupRememberedPath prefers the connection record then the last global path', () => {
-  localStorage.clear();
-  rememberPath('a', '/var/log');
-  expect(lookupRememberedPath('a', {})).toBe('/var/log');
-  expect(lookupRememberedPath('b', {})).toBe('/var/log');
 });

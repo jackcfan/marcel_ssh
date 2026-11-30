@@ -16,15 +16,13 @@ import {
   filterMentionEntries,
   resolveMentionTarget,
 } from '@/lib/fileMention';
-import { lookupRememberedPath } from '@/lib/fileManagerPathMemory';
-import { loadRemoteHomeDir, remoteDirCache } from '@/lib/remoteDirCache';
+import { remoteDirCache } from '@/lib/remoteDirCache';
 import { useAgentDraftStore } from '@/stores/agentDraftStore';
-import { useFileNavStore } from '@/stores/fileNavStore';
-import { useSettingsStore } from '@/stores/settingsStore';
 
 /**
  * Agent 输入框 `@` 路径补全的状态机：把草稿文本、光标、远端目录缓存和键盘交互
- * 串在一起。补全对象是**当前 SSH 会话的远端 POSIX 路径**，列举走 `remoteDirCache`。
+ * 串在一起。补全对象是**当前 SSH 会话从根目录开始的绝对 POSIX 路径**，列举走
+ * `remoteDirCache`；相对路径与家目录不参与补全（agent 没有工作目录概念）。
  */
 export interface AgentFileMentionApi {
   open: boolean;
@@ -45,7 +43,6 @@ export interface AgentFileMentionApi {
 interface UseAgentFileMentionArgs {
   draftKey: string;
   sessionId: string | null;
-  connectionKey: string | null;
   canInteract: boolean;
   inputRef: RefObject<HTMLTextAreaElement>;
   setInput: (text: string) => void;
@@ -62,46 +59,26 @@ interface MentionListing {
 export function useAgentFileMention({
   draftKey,
   sessionId,
-  connectionKey,
   canInteract,
   inputRef,
   setInput,
 }: UseAgentFileMentionArgs): AgentFileMentionApi {
   const text = useAgentDraftStore((s) => s.drafts[draftKey]?.text ?? '');
-  const viewingDir = useFileNavStore((s) =>
-    sessionId ? s.viewingDir[sessionId] : undefined,
-  );
-  // 旧版目录记忆只读一次即可，不进订阅：设置变化不该让补全状态重建。
-  // 按 connectionKey 缓存，避免每次渲染（每敲一个键）都同步读 localStorage。
-  const remembered = useMemo(
-    () => lookupRememberedPath(connectionKey, useSettingsStore.getState().settings),
-    [connectionKey],
-  );
 
   const [caret, setCaret] = useState(() => text.length);
-  // 家目录按会话记忆；切换会话后旧结果因 sessionId 不匹配而失效。
-  const [home, setHome] = useState<{ sessionId: string; dir: string | null } | null>(
-    null,
-  );
   const [listing, setListing] = useState<MentionListing | null>(null);
   const [activeIndex, setActiveIndex] = useState(0);
-  /** 被 Esc 关闭的 token 签名（`start:end:text`），只对同一个 token 生效。 */
+  /** 被 Esc 关闭的 token 签名（`start:end:caret:text`），只对同一个 token 生效。 */
   const [dismissed, setDismissed] = useState<string | null>(null);
   /** 补全后要写回 textarea 的光标位置；为 null 表示没有待处理。 */
   const [pendingCaret, setPendingCaret] = useState<number | null>(null);
   /** 异步列举的序号守卫：切会话 / 换目录后旧结果不得渲染。 */
   const seqRef = useRef(0);
 
-  const homeDir = sessionId !== null && home?.sessionId === sessionId ? home.dir : null;
-  const homeReady = sessionId !== null && home?.sessionId === sessionId;
-  const baseDir = viewingDir ?? remembered ?? homeDir ?? '/';
-  /** 既没有浏览目录/记忆目录、家目录又还没解析时，先不列举，避免先闪一下根目录。 */
-  const baseReady = !!viewingDir || remembered !== null || homeReady;
-
   const token = useMemo(() => extractMentionToken(text, caret), [text, caret]);
   const target = useMemo(
-    () => (token ? resolveMentionTarget(token.typed, baseDir, homeDir) : null),
-    [token, baseDir, homeDir],
+    () => (token ? resolveMentionTarget(token.typed) : null),
+    [token],
   );
   const targetDir = target?.dir ?? null;
 
@@ -137,23 +114,10 @@ export function useAgentFileMention({
     dismissed !== tokenSignature &&
     (entries.length > 0 || error !== null);
 
-  // 解析家目录：每个会话一次，切换会话时旧结果通过 sessionId 比较自然失效。
-  useEffect(() => {
-    if (!sessionId || !canInteract) return;
-    let active = true;
-    void loadRemoteHomeDir(sessionId).then((dir) => {
-      if (!active) return;
-      setHome({ sessionId, dir });
-    });
-    return () => {
-      active = false;
-    };
-  }, [sessionId, canInteract]);
-
   // 列举目标目录：序号守卫保证切会话/换目录后的迟到结果被丢弃。
   useEffect(() => {
     const seq = ++seqRef.current;
-    if (!canInteract || !sessionId || targetDir === null || !baseReady) {
+    if (!canInteract || !sessionId || targetDir === null) {
       setListing(null);
       return;
     }
@@ -180,7 +144,7 @@ export function useAgentFileMention({
         });
       },
     );
-  }, [canInteract, sessionId, targetDir, baseReady]);
+  }, [canInteract, sessionId, targetDir]);
 
   // 补全后把光标写回 textarea。受控输入框通常已由 React 提交新值；这里顺手对齐
   // 一次非受控/测试场景的 DOM 值，否则 setSelectionRange 会按旧值截断。
@@ -234,7 +198,8 @@ export function useAgentFileMention({
       // IME 组合中不处理任何键，交给输入法。
       if (e.nativeEvent.isComposing) return false;
       if (!canInteract || sessionId === null) return false;
-      if (!token) return false;
+      // 只有 `/` 开头的绝对 token 才算补全目标；`@data`、`@~` 等不消费任何按键。
+      if (!token || !target) return false;
 
       const count = entries.length;
       switch (e.key) {
@@ -273,6 +238,7 @@ export function useAgentFileMention({
       canInteract,
       sessionId,
       token,
+      target,
       entries,
       open,
       pick,

@@ -1,5 +1,7 @@
 # Agent 输入框 `@` 远端路径补全 Implementation Plan
 
+> **2026-11-30 后续变更：** 路径范围已收窄为仅 `/` 开头的绝对路径（去掉相对路径、`~/` 与基准目录推断），并修复了绝对路径补全被家目录解析门控的问题。以设计稿 `docs/superpowers/specs/2026-11-30-agent-file-mention-design.md` 和当前代码为准；下文 Task 1/4/6 中关于 baseDir、`~/`、相对路径、`connectionKey` 的段落是初始实现记录。
+
 > **For agentic workers:** REQUIRED SUB-SKILL: Use superpowers:subagent-driven-development (recommended) or superpowers:executing-plans to implement this plan task-by-task. Steps use checkbox (`- [ ]`) syntax for tracking.
 
 **Goal:** 在 Windows 桌面 Agent 聊天框里，输入 `@` 后用 Tab/Enter 从当前 SSH 会话的远端目录补全绝对路径，不存在的路径照常可输入、可发送。

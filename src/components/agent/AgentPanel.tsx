@@ -556,7 +556,6 @@ export default function AgentPanel() {
           canInteract={canInteract}
           activeSessionStatus={activeSession?.status}
           sessionId={activeSessionId}
-          connectionKey={activeConfigId ?? activeSession?.connectionId ?? null}
           commandMenuOpen={commandMenuOpen}
           commandMenuRef={commandMenuRef}
           inputRef={inputRef}

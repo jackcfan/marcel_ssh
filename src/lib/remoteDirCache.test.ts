@@ -1,9 +1,5 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
-import {
-  clearRemoteHomeDir,
-  loadRemoteHomeDir,
-  RemoteDirCache,
-} from './remoteDirCache';
+import { RemoteDirCache } from './remoteDirCache';
 
 const entry = (name: string) => ({
   name, is_dir: false, is_file: true, is_symlink: false, size: 0, mode: 0o644,
@@ -11,7 +7,7 @@ const entry = (name: string) => ({
 
 describe('RemoteDirCache', () => {
   afterEach(() => {
-    clearRemoteHomeDir();
+    vi.restoreAllMocks();
   });
 
   it('caches a listing within the TTL and refetches after it', async () => {
@@ -68,23 +64,5 @@ describe('RemoteDirCache', () => {
     cache.clearSession('s1');
     expect(cache.peek('s1', '/a')).toBeNull();
     expect(cache.peek('s2', '/a')).not.toBeNull();
-  });
-});
-
-describe('loadRemoteHomeDir', () => {
-  it('memoizes the home directory per session', async () => {
-    const fetcher = vi.fn(async () => '/home/u');
-    await expect(loadRemoteHomeDir('s1', fetcher)).resolves.toBe('/home/u');
-    await expect(loadRemoteHomeDir('s1', fetcher)).resolves.toBe('/home/u');
-    expect(fetcher).toHaveBeenCalledTimes(1);
-  });
-
-  it('resolves null on failure and retries next time', async () => {
-    const fetcher = vi.fn()
-      .mockRejectedValueOnce(new Error('offline'))
-      .mockResolvedValueOnce('/home/u');
-    await expect(loadRemoteHomeDir('s2', fetcher)).resolves.toBeNull();
-    await expect(loadRemoteHomeDir('s2', fetcher)).resolves.toBe('/home/u');
-    expect(fetcher).toHaveBeenCalledTimes(2);
   });
 });

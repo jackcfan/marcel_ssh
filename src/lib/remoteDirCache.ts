@@ -1,15 +1,12 @@
 /**
- * 远端目录列举的短期缓存与家目录解析（Agent @ 文件补全用）。
+ * 远端目录列举的短期缓存（Agent @ 文件补全用）。
  *
  * 补全面板每次按键都可能对着同一个目录反复列举，SFTP 往返很贵；这里按
  * `sessionId + path` 缓存 15 秒、最多 50 个目录，并发请求共享同一个在途
  * Promise。列举失败不缓存——下次调用会重试，权限问题不会在 TTL 内被掩盖。
- *
- * 家目录解析（`sftpHomeDir`）每个会话只需一次，按会话记住结果；失败同样不
- * 记住，下次重试。
  */
 
-import { sftpHomeDir, sftpListDir } from '@/lib/tauri';
+import { sftpListDir } from '@/lib/tauri';
 import type { SftpFileEntry } from '@/lib/types';
 
 const DEFAULT_TTL_MS = 15_000;
@@ -139,30 +136,3 @@ export class RemoteDirCache {
 
 /** 连接真实 SFTP 的共享缓存实例。 */
 export const remoteDirCache = new RemoteDirCache({ listDir: sftpListDir });
-
-const homeDirCache = new Map<string, Promise<string | null>>();
-
-/**
- * 取会话的远端家目录，按会话记住。失败返回 null 且不记住，下次重试。
- * `fetcher` 仅用于测试注入，默认走 `sftpHomeDir`。
- */
-export function loadRemoteHomeDir(
-  sessionId: string,
-  fetcher: (id: string) => Promise<string> = sftpHomeDir,
-): Promise<string | null> {
-  const existing = homeDirCache.get(sessionId);
-  if (existing) return existing;
-
-  const promise = fetcher(sessionId).catch(() => {
-    if (homeDirCache.get(sessionId) === promise) homeDirCache.delete(sessionId);
-    return null;
-  });
-  homeDirCache.set(sessionId, promise);
-  return promise;
-}
-
-/** 清掉一个会话（或全部会话）记住的家目录。 */
-export function clearRemoteHomeDir(sessionId?: string): void {
-  if (sessionId === undefined) homeDirCache.clear();
-  else homeDirCache.delete(sessionId);
-}

@@ -41,48 +41,26 @@ describe('extractMentionToken', () => {
 });
 
 describe('resolveMentionTarget', () => {
-  it('resolves relative segments against the base directory', () => {
-    expect(resolveMentionTarget('var/log', '/home/u', '/home/u')).toEqual({
-      dir: '/home/u/var',
-      prefix: 'log',
-    });
-    expect(resolveMentionTarget('', '/home/u', '/home/u')).toEqual({
-      dir: '/home/u',
-      prefix: '',
-    });
-    expect(resolveMentionTarget('var/', '/home/u', '/home/u')).toEqual({
-      dir: '/home/u/var',
-      prefix: '',
-    });
+  it('resolves absolute paths from the root only', () => {
+    expect(resolveMentionTarget('/data')).toEqual({ dir: '/', prefix: 'data' });
+    expect(resolveMentionTarget('/etc/ng')).toEqual({ dir: '/etc', prefix: 'ng' });
+    expect(resolveMentionTarget('/etc/')).toEqual({ dir: '/etc', prefix: '' });
+    expect(resolveMentionTarget('/')).toEqual({ dir: '/', prefix: '' });
   });
 
-  it('resolves absolute and home-relative inputs', () => {
-    expect(resolveMentionTarget('/etc/ng', '/home/u', '/home/u')).toEqual({
-      dir: '/etc',
-      prefix: 'ng',
-    });
-    expect(resolveMentionTarget('/', '/home/u', '/home/u')).toEqual({ dir: '/', prefix: '' });
-    expect(resolveMentionTarget('~/conf', '/home/u', '/home/u')).toEqual({
-      dir: '/home/u',
-      prefix: 'conf',
-    });
-    expect(resolveMentionTarget('~', '/home/u', '/home/u')).toEqual({ dir: '/home/u', prefix: '' });
-  });
-
-  it('returns null for ~ when the home directory is unknown', () => {
-    expect(resolveMentionTarget('~/conf', '/', null)).toBeNull();
+  it('rejects everything that does not start with a slash', () => {
+    expect(resolveMentionTarget('')).toBeNull();
+    expect(resolveMentionTarget('data')).toBeNull();
+    expect(resolveMentionTarget('var/log')).toBeNull();
+    expect(resolveMentionTarget('~')).toBeNull();
+    expect(resolveMentionTarget('~/conf')).toBeNull();
+    expect(resolveMentionTarget('../et')).toBeNull();
   });
 
   it('normalizes . and .. without escaping the root', () => {
-    expect(resolveMentionTarget('../et', '/home/u/proj', '/home/u')).toEqual({
-      dir: '/home/u',
-      prefix: 'et',
-    });
-    expect(resolveMentionTarget('../../../../x', '/home/u', '/home/u')).toEqual({
-      dir: '/',
-      prefix: 'x',
-    });
-    expect(resolveMentionTarget('/a/./b/../c', '/', '/')).toEqual({ dir: '/a', prefix: 'c' });
+    expect(resolveMentionTarget('/../../x')).toEqual({ dir: '/', prefix: 'x' });
+    expect(resolveMentionTarget('/a/./b/../c')).toEqual({ dir: '/a', prefix: 'c' });
+    expect(resolveMentionTarget('//etc//ng')).toEqual({ dir: '/etc', prefix: 'ng' });
   });
 });
 

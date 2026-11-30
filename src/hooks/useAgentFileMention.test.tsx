@@ -4,24 +4,18 @@ import { createRoot, type Root } from 'react-dom/client';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import type { SftpFileEntry } from '@/lib/types';
 
-const { sftpListDir, sftpHomeDir } = vi.hoisted(() => ({
+const { sftpListDir } = vi.hoisted(() => ({
   sftpListDir: vi.fn(),
-  sftpHomeDir: vi.fn(),
 }));
 vi.mock('@/lib/tauri', () => ({
   sftpListDir,
-  sftpHomeDir,
   agentDeleteMessageImage: vi.fn(),
   agentReadMessageImage: vi.fn(),
 }));
-vi.mock('@/stores/settingsStore', () => ({
-  useSettingsStore: Object.assign(() => ({}), { getState: () => ({ settings: {} }) }),
-}));
 
 import { useAgentFileMention, type AgentFileMentionApi } from './useAgentFileMention';
-import { remoteDirCache, clearRemoteHomeDir } from '@/lib/remoteDirCache';
+import { remoteDirCache } from '@/lib/remoteDirCache';
 import { useAgentDraftStore } from '@/stores/agentDraftStore';
-import { useFileNavStore } from '@/stores/fileNavStore';
 
 (globalThis as Record<string, unknown>).IS_REACT_ACT_ENVIRONMENT = true;
 
@@ -40,7 +34,6 @@ function Harness(props: { sessionId: string | null; canInteract: boolean }) {
   api = useAgentFileMention({
     draftKey: DRAFT_KEY,
     sessionId: props.sessionId,
-    connectionKey: 'conn-1',
     canInteract: props.canInteract,
     inputRef: inputRef as RefObject<HTMLTextAreaElement>,
     setInput: (text) => useAgentDraftStore.getState().setText(DRAFT_KEY, text),
@@ -49,8 +42,6 @@ function Harness(props: { sessionId: string | null; canInteract: boolean }) {
 }
 
 async function flush() {
-  // 家目录解析 → 目录列举是串行的异步链，每轮 act 之后再让下一轮微任务落定，
-  // 避免第一轮列表更新落到 act 之外触发警告。
   for (let i = 0; i < 3; i += 1) {
     await act(async () => { await new Promise((resolve) => setTimeout(resolve, 0)); });
   }
@@ -81,14 +72,15 @@ function key(k: string, opts: KeyOptions = {}): ReactKeyboardEvent<HTMLTextAreaE
 
 beforeEach(async () => {
   remoteDirCache.clear();
-  clearRemoteHomeDir();
-  useFileNavStore.setState({ viewingDir: {} });
   useAgentDraftStore.setState({ drafts: {} });
-  localStorage.clear();
-  sftpHomeDir.mockResolvedValue('/home/u');
   sftpListDir.mockImplementation(async (_s: string, path: string) => {
-    if (path === '/home/u') return [entry('etc', true), entry('notes.txt')];
-    if (path === '/home/u/etc') return [entry('hosts')];
+    if (path === '/') {
+      return [entry('data', true), entry('etc', true), entry('notes.txt')];
+    }
+    if (path === '/data') {
+      return [entry('logs', true), entry('qw', true), entry('www', true)];
+    }
+    if (path === '/etc') return [entry('hosts')];
     return [];
   });
   host = document.createElement('div');
@@ -102,7 +94,6 @@ beforeEach(async () => {
 afterEach(() => {
   act(() => root.unmount());
   host.remove();
-  localStorage.clear();
 });
 
 describe('useAgentFileMention', () => {
@@ -112,62 +103,79 @@ describe('useAgentFileMention', () => {
     return consumed;
   }
 
-  it('lists the home directory and accepts a directory with Tab', async () => {
-    await type('@');
+  it('completes @/data from the root without any home or file-manager state', async () => {
+    await type('@/data');
     expect(api.open).toBe(true);
-    expect(api.dir).toBe('/home/u');
-    expect(api.entries.map((e) => e.name)).toEqual(['etc', 'notes.txt']);
+    expect(api.dir).toBe('/');
+    expect(api.entries.map((e) => e.name)).toEqual(['data']);
     expect(press('Tab')).toBe(true);
-    expect(useAgentDraftStore.getState().getDraft(DRAFT_KEY).text).toBe('@/home/u/etc/');
-    expect(textarea.selectionStart).toBe('@/home/u/etc/'.length);
-    // 目录补全后面板保持打开并列举新目录，等这次异步落定再结束测试。
+    expect(useAgentDraftStore.getState().getDraft(DRAFT_KEY).text).toBe('@/data/');
+    expect(textarea.selectionStart).toBe('@/data/'.length);
+    await flush();
+  });
+
+  it('lists root entries for a bare @/ and accepts a directory with Tab', async () => {
+    await type('@/');
+    expect(api.open).toBe(true);
+    expect(api.dir).toBe('/');
+    expect(api.entries.map((e) => e.name)).toEqual(['data', 'etc', 'notes.txt']);
+    expect(press('Tab')).toBe(true);
+    expect(useAgentDraftStore.getState().getDraft(DRAFT_KEY).text).toBe('@/data/');
     await flush();
   });
 
   it('accepts a file with Enter and closes with a trailing space', async () => {
-    await type('@');
-    act(() => api.setActiveIndex(1));
+    await type('@/');
+    act(() => api.setActiveIndex(2));
     expect(press('Enter')).toBe(true);
-    expect(useAgentDraftStore.getState().getDraft(DRAFT_KEY).text).toBe('@/home/u/notes.txt ');
+    expect(useAgentDraftStore.getState().getDraft(DRAFT_KEY).text).toBe('@/notes.txt ');
     expect(api.open).toBe(false);
+  });
+
+  it('does not open or consume keys for relative tokens', async () => {
+    await type('@data');
+    expect(api.open).toBe(false);
+    expect(press('Enter')).toBe(false);
+    expect(press('Tab')).toBe(false);
+    expect(useAgentDraftStore.getState().getDraft(DRAFT_KEY).text).toBe('@data');
   });
 
   it('does not consume Enter when there are no matches, so sending still works', async () => {
-    await type('@no-such-file');
+    await type('@/no-such-file');
     expect(api.open).toBe(false);
     expect(press('Enter')).toBe(false);
     expect(press('Tab')).toBe(true);
-    expect(useAgentDraftStore.getState().getDraft(DRAFT_KEY).text).toBe('@no-such-file');
+    expect(useAgentDraftStore.getState().getDraft(DRAFT_KEY).text).toBe('@/no-such-file');
   });
 
   it('Escape dismisses the panel for the current token only', async () => {
-    await type('@');
+    await type('@/e');
     expect(press('Escape')).toBe(true);
     expect(api.open).toBe(false);
-    await type('@e');
+    await type('@/etc');
     expect(api.open).toBe(true);
   });
 
   it('reopens after Escape once the caret moves within the same token', async () => {
-    await type('@e');
+    await type('@/e');
     expect(press('Escape')).toBe(true);
     expect(api.open).toBe(false);
-    act(() => { api.onDraftChange('@e', 1); });
+    act(() => { api.onDraftChange('@/e', 2); });
     await flush();
     expect(api.open).toBe(true);
   });
 
   it('reopens after Escape once the token is cleared and retyped', async () => {
-    await type('@');
+    await type('@/');
     expect(press('Escape')).toBe(true);
     expect(api.open).toBe(false);
     await type('');
-    await type('@');
+    await type('@/');
     expect(api.open).toBe(true);
   });
 
   it('does not consume Shift+Enter so it can insert a newline', async () => {
-    await type('@');
+    await type('@/');
     expect(api.open).toBe(true);
     const before = useAgentDraftStore.getState().getDraft(DRAFT_KEY).text;
     expect(press('Enter', { shiftKey: true })).toBe(false);
@@ -175,15 +183,15 @@ describe('useAgentFileMention', () => {
   });
 
   it('ignores keys while an IME composition is active', async () => {
-    await type('@');
+    await type('@/');
     expect(press('Tab', { isComposing: true })).toBe(false);
-    expect(useAgentDraftStore.getState().getDraft(DRAFT_KEY).text).toBe('@');
+    expect(useAgentDraftStore.getState().getDraft(DRAFT_KEY).text).toBe('@/');
   });
 
   it('does not let a stale session result render after switching sessions', async () => {
     let resolveOld!: (v: SftpFileEntry[]) => void;
     sftpListDir.mockImplementationOnce(() => new Promise<SftpFileEntry[]>((r) => { resolveOld = r; }));
-    await type('@');
+    await type('@/');
     await act(async () => root.render(<Harness sessionId="s2" canInteract />));
     sftpListDir.mockResolvedValue([]);
     await flush();
@@ -193,15 +201,15 @@ describe('useAgentFileMention', () => {
 
   it('surfaces a listing error but still lets Enter fall through', async () => {
     sftpListDir.mockRejectedValue(new Error('permission denied'));
-    await type('@');
-    expect(api.dir).toBe('/home/u');
+    await type('@/');
+    expect(api.dir).toBe('/');
     expect(api.error).toContain('permission denied');
     expect(press('Enter')).toBe(false);
   });
 
   it('does nothing when the session is disconnected', async () => {
     await act(async () => root.render(<Harness sessionId="s1" canInteract={false} />));
-    await type('@');
+    await type('@/');
     expect(api.open).toBe(false);
     expect(press('Tab')).toBe(false);
   });

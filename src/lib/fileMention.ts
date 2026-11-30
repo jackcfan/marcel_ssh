@@ -59,32 +59,18 @@ function normalizeAbsolute(path: string): string {
 /**
  * 把用户输入的 `@` 后路径解析为「目录 + 前缀」。
  *
+ * 只接受从根目录开始的绝对路径（agent 没有工作目录概念，相对路径会误导）：
+ * - `/data` → `/` + `data`
  * - `/etc/ng` → `/etc` + `ng`
- * - `~/conf` → home + `conf`
- * - `nginx/co` → `<baseDir>/nginx` + `co`
- * - `../et` → normalize(`<baseDir>/..`) + `et`
- * - 空 → baseDir + 空前缀
+ * - `/etc/` → `/etc` + 空前缀
+ * - 空、`~`、`var/log`、`../x` → null（不弹补全）
  */
-export function resolveMentionTarget(
-  typed: string,
-  baseDir: string,
-  homeDir: string | null,
-): MentionTarget | null {
-  const isHome = typed === '~' || typed.startsWith('~/');
+export function resolveMentionTarget(typed: string): MentionTarget | null {
+  if (!typed.startsWith('/')) return null;
   const slash = typed.lastIndexOf('/');
-  const dirInput = isHome && typed === '~' ? '~' : slash >= 0 ? typed.slice(0, slash) : '';
-  const prefix = isHome && typed === '~' ? '' : slash >= 0 ? typed.slice(slash + 1) : typed;
-
-  let joined: string;
-  if (isHome) {
-    if (!homeDir) return null;
-    joined = homeDir + '/' + dirInput.slice(1);
-  } else if (typed.startsWith('/')) {
-    joined = dirInput || '/';
-  } else {
-    joined = baseDir + '/' + dirInput;
-  }
-  return { dir: normalizeAbsolute(joined), prefix };
+  const dirInput = slash === 0 ? '/' : typed.slice(0, slash);
+  const prefix = typed.slice(slash + 1);
+  return { dir: normalizeAbsolute(dirInput), prefix };
 }
 
 /**
