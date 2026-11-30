@@ -72,9 +72,10 @@ export function useAgentFileMention({
     sessionId ? s.viewingDir[sessionId] : undefined,
   );
   // 旧版目录记忆只读一次即可，不进订阅：设置变化不该让补全状态重建。
-  const remembered = lookupRememberedPath(
-    connectionKey,
-    useSettingsStore.getState().settings,
+  // 按 connectionKey 缓存，避免每次渲染（每敲一个键）都同步读 localStorage。
+  const remembered = useMemo(
+    () => lookupRememberedPath(connectionKey, useSettingsStore.getState().settings),
+    [connectionKey],
   );
 
   const [caret, setCaret] = useState(() => text.length);
@@ -120,8 +121,14 @@ export function useAgentFileMention({
   );
 
   const tokenSignature = token
-    ? `${token.start}:${token.end}:${text.slice(token.start, token.end)}`
+    ? `${token.start}:${token.end}:${caret}:${text.slice(token.start, token.end)}`
     : null;
+  // token 消失后清掉 Esc 留下的 dismissed，否则之后重新输入同一个 token
+  // （签名恰好相同）会一直保持关闭。这里按布尔值订阅，避免 token 对象抖动。
+  const hasToken = token !== null;
+  useEffect(() => {
+    if (!hasToken) setDismissed(null);
+  }, [hasToken]);
   const open =
     canInteract &&
     sessionId !== null &&
@@ -236,6 +243,8 @@ export function useAgentFileMention({
           if (open && count > 0) pick(activeIndex);
           return true;
         case 'Enter':
+          // Shift+Enter 保留换行能力，不补全。
+          if (e.shiftKey) return false;
           // 有候选才消费 Enter；纯错误面板或无候选时必须让发送继续。
           if (open && count > 0) {
             pick(activeIndex);

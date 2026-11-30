@@ -66,8 +66,11 @@ let inputRef: RefObject<HTMLTextAreaElement>;
 let onKeyDown: ReturnType<typeof vi.fn>;
 
 async function flush() {
-  await act(async () => { await Promise.resolve(); });
-  await act(async () => { await Promise.resolve(); });
+  // 家目录解析 → 目录列举是串行的异步链，多轮 act 才能让每轮状态更新都落在
+  // act 内，避免出现 act(...) 警告。
+  for (let i = 0; i < 3; i += 1) {
+    await act(async () => { await new Promise((resolve) => setTimeout(resolve, 0)); });
+  }
 }
 
 async function type(value: string) {
@@ -145,6 +148,8 @@ describe('AgentComposer @ mention wiring', () => {
     expect(ev.defaultPrevented).toBe(true);
     expect(onKeyDown).not.toHaveBeenCalled();
     expect(useAgentDraftStore.getState().getDraft('conv:c1').text).toBe('@/home/u/etc/');
+    // 目录补全后插入了新目录列举，等异步落定再结束测试。
+    await flush();
   });
 
   it('sends Enter when there is no match', async () => {

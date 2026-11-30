@@ -49,22 +49,32 @@ function Harness(props: { sessionId: string | null; canInteract: boolean }) {
 }
 
 async function flush() {
-  await act(async () => { await Promise.resolve(); });
-  await act(async () => { await Promise.resolve(); });
+  // 家目录解析 → 目录列举是串行的异步链，每轮 act 之后再让下一轮微任务落定，
+  // 避免第一轮列表更新落到 act 之外触发警告。
+  for (let i = 0; i < 3; i += 1) {
+    await act(async () => { await new Promise((resolve) => setTimeout(resolve, 0)); });
+  }
 }
 
 async function type(value: string) {
-  useAgentDraftStore.getState().setText(DRAFT_KEY, value);
-  textarea.value = value;
-  textarea.setSelectionRange(value.length, value.length);
-  act(() => api.onDraftChange(value, value.length));
+  act(() => {
+    useAgentDraftStore.getState().setText(DRAFT_KEY, value);
+    textarea.value = value;
+    textarea.setSelectionRange(value.length, value.length);
+    api.onDraftChange(value, value.length);
+  });
   await flush();
 }
 
-function key(k: string, opts: { isComposing?: boolean } = {}): ReactKeyboardEvent<HTMLTextAreaElement> {
+interface KeyOptions {
+  isComposing?: boolean;
+  shiftKey?: boolean;
+}
+
+function key(k: string, opts: KeyOptions = {}): ReactKeyboardEvent<HTMLTextAreaElement> {
   return {
     key: k,
-    shiftKey: false,
+    shiftKey: opts.shiftKey ?? false,
     nativeEvent: { isComposing: opts.isComposing ?? false },
   } as unknown as ReactKeyboardEvent<HTMLTextAreaElement>;
 }
@@ -96,7 +106,7 @@ afterEach(() => {
 });
 
 describe('useAgentFileMention', () => {
-  function press(k: string, opts: { isComposing?: boolean } = {}) {
+  function press(k: string, opts: KeyOptions = {}) {
     let consumed = false;
     act(() => { consumed = api.handleKeyDown(key(k, opts)); });
     return consumed;
@@ -110,6 +120,8 @@ describe('useAgentFileMention', () => {
     expect(press('Tab')).toBe(true);
     expect(useAgentDraftStore.getState().getDraft(DRAFT_KEY).text).toBe('@/home/u/etc/');
     expect(textarea.selectionStart).toBe('@/home/u/etc/'.length);
+    // 目录补全后面板保持打开并列举新目录，等这次异步落定再结束测试。
+    await flush();
   });
 
   it('accepts a file with Enter and closes with a trailing space', async () => {
@@ -134,6 +146,32 @@ describe('useAgentFileMention', () => {
     expect(api.open).toBe(false);
     await type('@e');
     expect(api.open).toBe(true);
+  });
+
+  it('reopens after Escape once the caret moves within the same token', async () => {
+    await type('@e');
+    expect(press('Escape')).toBe(true);
+    expect(api.open).toBe(false);
+    act(() => { api.onDraftChange('@e', 1); });
+    await flush();
+    expect(api.open).toBe(true);
+  });
+
+  it('reopens after Escape once the token is cleared and retyped', async () => {
+    await type('@');
+    expect(press('Escape')).toBe(true);
+    expect(api.open).toBe(false);
+    await type('');
+    await type('@');
+    expect(api.open).toBe(true);
+  });
+
+  it('does not consume Shift+Enter so it can insert a newline', async () => {
+    await type('@');
+    expect(api.open).toBe(true);
+    const before = useAgentDraftStore.getState().getDraft(DRAFT_KEY).text;
+    expect(press('Enter', { shiftKey: true })).toBe(false);
+    expect(useAgentDraftStore.getState().getDraft(DRAFT_KEY).text).toBe(before);
   });
 
   it('ignores keys while an IME composition is active', async () => {

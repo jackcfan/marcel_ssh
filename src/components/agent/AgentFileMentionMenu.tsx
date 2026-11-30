@@ -46,8 +46,6 @@ export default function AgentFileMentionMenu({
       <div role="listbox" className="max-h-72 overflow-y-auto overscroll-contain p-1">
         {error ? (
           <div className="px-3 py-3 text-meta text-fg-tertiary">{error}</div>
-        ) : entries.length === 0 ? (
-          <div className="px-3 py-3 text-meta text-fg-tertiary">可继续输入完整路径</div>
         ) : (
           entries.map((entry, index) => (
             <div
