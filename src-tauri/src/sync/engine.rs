@@ -1579,6 +1579,10 @@ impl SyncEngine {
         // 本机已有数据整份导出并上传（相当于「加入这条流」）。没有驱动（T2 / T6 之前）
         // 时什么都不做：开关照样记下来，等驱动接上后下一轮开始走这条流。
         if let Some(driver) = self.drivers.get_mut(&name) {
+            // 驱动是在拿到 DK / 后端之前构造的：首次导出里的镜像合并与私钥 blob 上传
+            // 都需要它们，补齐后再导出（与 round_inner 里的注入同理）。
+            driver.set_data_key(&dk);
+            driver.set_backend(backend.clone());
             let segments = driver.export_full_for_join(strategy).await?;
             self.pending_segments.insert(name, segments);
             self.upload_stream(name, &backend, &dk).await?;
@@ -2265,6 +2269,7 @@ mod tests {
             target_account: None,
             tags: vec![],
             keep_alive: false,
+            credential_refs: Default::default(),
         }
     }
 

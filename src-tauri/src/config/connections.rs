@@ -1,3 +1,5 @@
+use std::collections::BTreeMap;
+
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 
@@ -109,6 +111,10 @@ pub struct SavedConnection {
     /// 自动保活：开启后后台每 3 分钟对每个在线会话发一次请求。旧数据没有 = 关闭。
     #[serde(default)]
     pub keep_alive: bool,
+    /// 纯 `${VAR}` 引用（键为凭据种类，取值为纯引用）。真实值永远在密钥链；
+    /// 只有引用本身随「普通配置」同步。见 `config::credential_refs`。
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub credential_refs: BTreeMap<String, String>,
 }
 
 /// Store for managing saved SSH connections.
@@ -249,6 +255,7 @@ mod tests {
             target_account: None,
             tags: vec![],
             keep_alive: false,
+            credential_refs: Default::default(),
         }
     }
 

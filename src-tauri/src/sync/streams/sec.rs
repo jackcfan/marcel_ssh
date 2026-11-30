@@ -434,6 +434,11 @@ pub struct SecretStreamDriver {
     ///
     /// 与槽位同理：**上传成功才能改基线**，否则段没传出去、下轮又以为已经同步过了。
     pending_key_baseline: Vec<(String, Option<String>)>,
+    /// 本轮捕获/导出的 op：引擎拿到 DK 之后、`ack_capture` 里补合并进镜像。
+    ///
+    /// 捕获阶段引擎刻意不给 DK，镜像合并不能在那里做——否则本机新值会静默丢掉，
+    /// 下一轮 land 用旧镜像把它写回去（重启首轮 / 离线后首轮最容易撞上）。
+    pending_ops: Vec<SecretOp>,
 }
 
 impl SecretStreamDriver {
@@ -457,6 +462,7 @@ impl SecretStreamDriver {
             clock,
             pending_baseline: Vec::new(),
             pending_key_baseline: Vec::new(),
+            pending_ops: Vec::new(),
         }
     }
 
@@ -779,16 +785,25 @@ impl StreamDriver for SecretStreamDriver {
         }
         self.pending_baseline = new_baseline;
         self.pending_key_baseline = key_baseline;
-        // 本机 op 先合并进镜像：否则同一条流里的旧值会在落地时被写回来。
-        let mut mirror = SecretMirror::load(&self.config_dir, self.dk.as_ref());
-        for op in &ops {
-            mirror.merge(op, &self.catalog);
-        }
-        mirror.save(self.dk.as_ref())?;
+        // 镜像合并留到 ack_capture：捕获阶段引擎刻意不给 DK，这里合并会静默丢掉本机新值。
+        self.pending_ops = ops.clone();
         self.encode_segments(ops)
     }
 
     async fn ack_capture(&mut self) -> Result<(), AppError> {
+        // 引擎在 upload 之前已经 set_data_key；此时把本轮捕获的 op 补进镜像，
+        // 保证紧接着的 land 不会用旧镜像把本机新值写回去。
+        if !self.pending_ops.is_empty() {
+            let Some(dk) = self.dk.clone() else {
+                return Err(AppError::Other("机密流缺少数据密钥，无法更新镜像".into()));
+            };
+            let mut mirror = SecretMirror::load(&self.config_dir, Some(&dk));
+            for op in &self.pending_ops {
+                mirror.merge(op, &self.catalog);
+            }
+            mirror.save(Some(&dk))?;
+            self.pending_ops.clear();
+        }
         if self.pending_baseline.is_empty() && self.pending_key_baseline.is_empty() {
             return Ok(());
         }
@@ -870,11 +885,8 @@ impl StreamDriver for SecretStreamDriver {
             return Ok(Vec::new());
         }
         self.pending_key_baseline = key_baseline;
-        let mut mirror = SecretMirror::load(&self.config_dir, self.dk.as_ref());
-        for op in &ops {
-            mirror.merge(op, &self.catalog);
-        }
-        mirror.save(self.dk.as_ref())?;
+        // 同 capture：合并留到 ack_capture（那里 DK 已由引擎注入）。
+        self.pending_ops = ops.clone();
         self.pending_baseline = new_baseline;
         self.encode_segments(ops)
     }
@@ -1067,8 +1079,77 @@ mod tests {
         }
     }
 
-    /// 同一毫秒内连发两条 op 必须分得出先后（导入后立刻删除）。
-    ///
+    /// 首轮（驱动构造时还没有 DK）捕获的本机值，必须在 ack 时补进镜像；
+    /// 否则下一轮 land 会用旧镜像把它写回去。
+    #[tokio::test]
+    async fn capture_without_dk_is_merged_into_mirror_at_ack() {
+        let tmp = tempfile::tempdir().unwrap();
+        let secrets = Arc::new(MemorySecrets::new());
+        secrets
+            .set(&SecretSlot::LlmChannel("ch1".into()), "v1")
+            .unwrap();
+        let mut d = driver(tmp.path(), secrets.clone());
+        let dk = DataKey::from_bytes(&[7u8; 32]).unwrap();
+
+        let segs = d.capture().await.unwrap();
+        assert_eq!(segs.len(), 1, "没有 DK 也要能捕获");
+
+        d.set_data_key(&dk);
+        d.ack_capture().await.unwrap();
+
+        let mirror = SecretMirror::load(tmp.path(), Some(&dk));
+        let value = mirror
+            .entries()
+            .find(|(account, _)| account.as_str() == "llm_channel_ch1")
+            .and_then(|(_, entry)| entry.value.as_ref())
+            .map(|v| v.as_str());
+        assert_eq!(value, Some("v1"), "捕获的值必须在 ack 时补进镜像");
+    }
+
+    /// 回归：镜像里是旧值 v1，本机离线改成 v2，重启后的首轮捕获没有 DK；
+    /// 注入 DK 并 ack 之后，land 不能把 v1 写回密钥链。
+    #[tokio::test]
+    async fn a_change_captured_without_dk_is_not_reverted_by_land() {
+        let tmp = tempfile::tempdir().unwrap();
+        let secrets = Arc::new(MemorySecrets::new());
+        let slot = SecretSlot::LlmChannel("ch1".into());
+        let dk = DataKey::from_bytes(&[9u8; 32]).unwrap();
+
+        // 上一轮已同步过 v1：镜像与基线里都是 v1。
+        let mut mirror = SecretMirror::load(tmp.path(), None);
+        mirror.merge(
+            &SecretOp::Set {
+                account: "llm_channel_ch1".into(),
+                hlc: Hlc {
+                    ms: 1,
+                    counter: 0,
+                    device: "d".into(),
+                },
+                value: ZeroizingString::new("v1"),
+            },
+            &catalog(),
+        );
+        mirror.save(Some(&dk)).unwrap();
+        let mut baseline = SecretBaseline::load(tmp.path()).unwrap();
+        baseline.upsert("llm_channel_ch1", "v1");
+        baseline.save().unwrap();
+
+        secrets.set(&slot, "v2").unwrap();
+        let mut d = driver(tmp.path(), secrets.clone());
+        let segs = d.capture().await.unwrap();
+        assert_eq!(segs.len(), 1);
+        d.set_data_key(&dk);
+        d.ack_capture().await.unwrap();
+        d.land().await.unwrap();
+
+        assert_eq!(
+            secrets.get(&slot).unwrap().as_deref(),
+            Some("v2"),
+            "落地不能把旧镜像写回来"
+        );
+    }
+
+    /// 同一毫秒内连发两条 op 必须分得出先后（导入后立刻删除）。    ///
     /// 曾经用 `wall_clock_ms()` + 恒定 `counter: 0`，两条 op 的时间戳**相等**，
     /// 而镜像合并是 `existing.hlc >= new` 就丢——删除墓碑被静默吞掉，
     /// 对面那台设备把私钥又落了回来。

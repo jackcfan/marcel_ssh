@@ -235,6 +235,15 @@ export type AuthMethod =
 /** Jump auth mode stored on SavedConnection (not runtime credentials). */
 export type JumpAuthMethod = 'withTarget' | 'Password' | 'PrivateKey';
 
+/** 连接凭据的种类（与 Rust `credential_refs` 的键一一对应）。 */
+export type CredentialRefKind =
+  | 'loginPassword'
+  | 'keyPassphrase'
+  | 'jumpPassword'
+  | 'jumpPassphrase'
+  | 'bastionPassword'
+  | 'bastionOtpSeed';
+
 export interface SavedConnection {
   id: string;
   name: string;
@@ -275,6 +284,11 @@ export interface SavedConnection {
   tags?: string[];
   /** 自动保活：开启后后台每 3 分钟对每个在线会话发一次请求。旧数据没有 = 关闭。 */
   keepAlive?: boolean;
+  /**
+   * 纯 `${VAR}` 引用（键为凭据种类）。真实值永远在密钥链；
+   * 只有引用本身随「普通配置」同步。
+   */
+  credentialRefs?: Partial<Record<CredentialRefKind, string>>;
 }
 
 /**

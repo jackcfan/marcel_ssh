@@ -1,5 +1,10 @@
 import { useEffect, useState } from 'react';
-import type { JumpAuthMethod, SavedConnection, StoredKeyMeta } from '@/lib/types';
+import type {
+  CredentialRefKind,
+  JumpAuthMethod,
+  SavedConnection,
+  StoredKeyMeta,
+} from '@/lib/types';
 import { DEFAULT_PORT } from '@/lib/constants';
 import * as tauri from '@/lib/tauri';
 import type { StoredSecretShape } from '@/lib/tauri';
@@ -7,11 +12,16 @@ import {
   buildSavedConnection,
   keyUsageCount,
   parsePortInput,
+  planCredentialWrites,
+  pruneCredentialRefs,
   referencedUndefinedEnvVars,
   secretSaveFailedMessage,
   shouldResetPortOnBlur,
   validateConnectionForm,
 } from '@/lib/connectionFormModel';
+import type { CredentialPlan } from '@/lib/connectionFormModel';
+import { applyCredentialPlan } from '@/lib/credentialWrites';
+import { getErrorMessage } from '@/lib/errors';
 import { describeAlgorithm, shortFingerprint } from '@/lib/privateKey';
 import { portNumber } from '@/lib/privacy';
 import { useConnectionStore } from '@/stores/connectionStore';
@@ -27,7 +37,7 @@ import TagInput from './TagInput';
 
 interface Props {
   connection?: SavedConnection;
-  onSave: (connection: SavedConnection) => void;
+  onSave: (connection: SavedConnection) => Promise<void> | void;
   onCancel: () => void;
   onTestConnection?: (connection: SavedConnection) => void;
   /**
@@ -119,6 +129,11 @@ export default function ConnectionForm({
   const [bastionOtpSeedShape, setBastionOtpSeedShape] =
     useState<StoredSecretShape>('none');
 
+  /** 连接 JSON 里的纯 `${VAR}` 引用（编辑时随 `connection` 一起进来）。 */
+  const [credentialRefs, setCredentialRefs] = useState<Record<string, string>>(
+    connection?.credentialRefs ?? {},
+  );
+
   const connections = useConnectionStore((s) => s.connections);
   const environmentVariables = useSettingsStore((s) => s.settings.environmentVariables);
 
@@ -143,12 +158,13 @@ export default function ConnectionForm({
   // 已保存凭证的形态（编辑模式才问得出来）。
   //
   // 只问「有没有 / 是不是 `${变量}` 引用」，密码原文永远不出后端。表单据此把输入框
-  // 回显成 `********` 或 `${********}`——以前这些都直接渲染成空输入框 / 「已保存」行，
-  // 用户看不出到底录没录。sudo 密码不在表单里编辑，只取一个布尔。
+  // 回显成 `********`；引用型直接显示引用原文（`${VAR}`，变量名不是秘密）。以前这些都
+  // 直接渲染成空输入框 / 「已保存」行，用户看不出到底录没录。sudo 密码不在表单里编辑，只取一个布尔。
   useEffect(() => {
     if (!connection?.id) return;
     let cancelled = false;
     const id = connection.id;
+    setCredentialRefs(connection.credentialRefs ?? {});
     void (async () => {
       try {
         const [
@@ -212,6 +228,7 @@ export default function ConnectionForm({
       targetAddress,
       targetAccount,
       keepAlive,
+      credentialRefs,
     });
 
   const validate = (): boolean => {
@@ -247,78 +264,88 @@ export default function ConnectionForm({
   /** 有几条连接在用这把私钥（含作为跳板机私钥），删除前要提醒清楚。 */
   const keyUsage = (id: string) => keyUsageCount(connections, id);
 
-  const persistSecrets = async (id: string) => {
+  /** 已保存形态：连接 JSON 里有纯引用时优先按环境变量引用显示。 */
+  const storedShape = (
+    kind: CredentialRefKind,
+    shape: StoredSecretShape,
+    enabled = true,
+  ): StoredSecretShape =>
+    !enabled ? 'none' : credentialRefs[kind] ? 'env' : shape;
+
+  /** 已保存的 `${VAR}` 引用原文，供密码框直接显示变量名而不是打码。 */
+  const storedEnvRef = (kind: CredentialRefKind): string | undefined =>
+    credentialRefs[kind];
+
+  /** 按当前表单分支收集本次输入的凭据（空 = 不提交，保持原样）。 */
+  const collectCredentialEdits = (): Partial<Record<CredentialRefKind, string>> => {
+    const edits: Partial<Record<CredentialRefKind, string>> = {};
     if (connectionType === 'bastion') {
-      if (bastionPassword) {
-        await tauri.saveBastionPassword(id, bastionPassword);
-      }
-      // 空 = 保持已保存的种子不动（清除走单独的「清除」入口）。不能在这里当成
-      // 「用户清空了」去删——编辑表单里种子本来就不回填明文，一保存就会误删。
-      if (bastionOtpSeed.trim()) {
-        await tauri.saveBastionOtpSeed(id, bastionOtpSeed.trim());
-      }
-      return;
+      if (bastionPassword) edits.bastionPassword = bastionPassword;
+      if (bastionOtpSeed.trim()) edits.bastionOtpSeed = bastionOtpSeed.trim();
+      return edits;
     }
-    // 主连接的密钥密码：只在用户这次真的填了才写，留空表示"保持已保存的那把"
     if (authMethod === 'PrivateKey' && passphrase) {
-      await tauri.savePassphrase(id, passphrase);
+      edits.keyPassphrase = passphrase;
     }
     // 登录密码。密码认证下它就是 SSH 登录密码；私钥连接下供 agent 的 sudo 自动填充。
-    // 与密钥密码是两个账号，千万别写串：写错账号会让 sudo 静默失效、或者让连接拿
-    // 密钥密码去当登录密码。
-    if (loginPassword) {
-      await tauri.savePassword(id, loginPassword);
-    }
-    if (!useJump) {
-      // Best-effort cleanup when jump is turned off
-      if (connection?.id) {
-        await Promise.allSettled([
-          tauri.deleteJumpPassword(id),
-          tauri.deleteJumpPassphrase(id),
-        ]);
+    if (loginPassword) edits.loginPassword = loginPassword;
+    if (useJump) {
+      if (jumpAuthMethod === 'Password' && jumpPassword) {
+        edits.jumpPassword = jumpPassword;
+      } else if (jumpAuthMethod === 'PrivateKey' && jumpPassphrase) {
+        edits.jumpPassphrase = jumpPassphrase;
       }
-      return;
     }
-    if (jumpAuthMethod === 'Password' && jumpPassword) {
-      await tauri.saveJumpPassword(id, jumpPassword);
-    } else if (jumpAuthMethod === 'PrivateKey' && jumpPassphrase) {
-      await tauri.saveJumpPassphrase(id, jumpPassphrase);
+    return edits;
+  };
+
+  /** 清除某个凭据：后端同时移除连接 JSON 引用并删密钥链；成功后刷新连接列表。 */
+  const clearCredential = async (kind: CredentialRefKind): Promise<boolean> => {
+    if (!connection?.id) return false;
+    try {
+      await tauri.clearConnectionCredential(connection.id, kind);
+      setCredentialRefs((prev) => {
+        const next = { ...prev };
+        delete next[kind];
+        return next;
+      });
+      void useConnectionStore.getState().fetchConnections({ silent: true });
+      return true;
+    } catch (err) {
+      console.warn('清除已保存的凭证失败:', err);
+      return false;
     }
   };
 
   const clearPassphrase = async () => {
-    if (!connection?.id) return;
-    try {
-      await tauri.deletePassphrase(connection.id);
+    if (await clearCredential('keyPassphrase')) {
       setPassphraseShape('none');
       setPassphrase('');
-    } catch (err) {
-      console.warn('清除已保存的密钥密码失败:', err);
     }
   };
 
   /** 删掉 account = 连接 id 的那条：密码认证下它就是登录密码，私钥连接下它是给
    *  agent 的 sudo 自动填充用的登录密码——同一个账号，两个分支共用这一个清除动作。 */
   const clearLoginPassword = async () => {
-    if (!connection?.id) return;
-    try {
-      await tauri.deletePassword(connection.id);
+    if (await clearCredential('loginPassword')) {
       setLoginPasswordShape('none');
       setLoginPassword('');
-    } catch (err) {
-      console.warn('清除已保存的登录密码失败:', err);
+    }
+  };
+
+  /** 清掉已保存的堡垒机密码。 */
+  const clearBastionPassword = async () => {
+    if (await clearCredential('bastionPassword')) {
+      setBastionPasswordShape('none');
+      setBastionPassword('');
     }
   };
 
   /** 清掉已保存的堡垒机 OTP 种子（表单里留空 = 保持不变，删除只能走这里）。 */
   const clearBastionOtpSeed = async () => {
-    if (!connection?.id) return;
-    try {
-      await tauri.deleteBastionOtpSeed(connection.id);
+    if (await clearCredential('bastionOtpSeed')) {
       setBastionOtpSeedShape('none');
       setBastionOtpSeed('');
-    } catch (err) {
-      console.warn('清除已保存的 OTP 种子失败:', err);
     }
   };
 
@@ -336,19 +363,42 @@ export default function ConnectionForm({
   const handleSave = async () => {
     if (!validate()) return;
     const saved = buildSaved();
-    let secretWarning: string | null = null;
+    const deletes: CredentialRefKind[] = [];
+    if (connectionType !== 'bastion' && !useJump && connection?.id) {
+      // 关闭跳板机：与旧行为一致地清掉已保存的跳板机凭据，同时移除对应引用。
+      deletes.push('jumpPassword', 'jumpPassphrase');
+    }
+    const plan: CredentialPlan = planCredentialWrites(
+      credentialRefs,
+      collectCredentialEdits(),
+      deletes,
+    );
+    // 连接类型 / 认证方式改过之后，旧形态的引用不再适用：保存时一并剪掉。
+    const refs = pruneCredentialRefs(plan.refs, {
+      connectionType,
+      authMethod,
+      useJump,
+      jumpAuthMethod,
+    });
+    saved.credentialRefs = Object.keys(refs).length ? refs : undefined;
+
+    // 先落连接 JSON（引用），成功后再动密钥链：两边互斥，顺序反了会在保存失败时
+    // 留下"引用还在 / 值已经没了"的半截状态。
     try {
-      await persistSecrets(saved.id);
+      await onSave(saved);
+    } catch (err) {
+      console.warn('保存连接失败:', err);
+      onSecretsSaveError(`保存连接失败：${getErrorMessage(err)}`);
+      return;
+    }
+    try {
+      await applyCredentialPlan(saved.id, plan);
     } catch (err) {
       console.warn('保存凭证失败:', err);
       // 凭证没进密钥链这件事必须让用户知道（否则他以为已经记住了，下次又得输）。
       // 连接本身照存——这是既有的取舍：密钥链不可用不该挡着保存/连接。
-      secretWarning = secretSaveFailedMessage('凭证', err, 'form');
+      onSecretsSaveError(secretSaveFailedMessage('凭证', err, 'form'));
     }
-    onSave(saved);
-    // 报给宿主放在 onSave **之后**：宿主可能在自己的 onSave 里清错误（连接列表就是），
-    // 先说再清等于没说。
-    if (secretWarning) onSecretsSaveError(secretWarning);
     // 引用了未定义环境变量：不拦保存，但提醒一句（连接时 Rust 侧会报「未定义」）。
     const undefinedVars = referencedUndefinedEnvVars(environmentVariables, [
       host,
@@ -364,6 +414,12 @@ export default function ConnectionForm({
       targetAccount,
       keyPath,
       jumpKeyPath,
+      bastionPassword,
+      bastionOtpSeed,
+      passphrase,
+      loginPassword,
+      jumpPassword,
+      jumpPassphrase,
     ]);
     if (undefinedVars.length > 0) {
       onSecretsSaveError(
@@ -473,7 +529,8 @@ export default function ConnectionForm({
           label="密码（可选）"
           value={loginPassword}
           onChange={setLoginPassword}
-          stored={connection?.id ? loginPasswordShape : 'none'}
+          stored={storedShape('loginPassword', loginPasswordShape, Boolean(connection?.id))}
+          envRef={storedEnvRef('loginPassword')}
           placeholder={
             connection?.id ? '留空则保持不变' : '留空则连接时输入'
           }
@@ -556,7 +613,8 @@ export default function ConnectionForm({
             label="密钥密码（可选）"
             value={passphrase}
             onChange={setPassphrase}
-            stored={connection?.id ? passphraseShape : 'none'}
+            stored={storedShape('keyPassphrase', passphraseShape, Boolean(connection?.id))}
+            envRef={storedEnvRef('keyPassphrase')}
             placeholder={
               connection?.id ? '留空则保持不变' : '留空则连接时输入'
             }
@@ -569,7 +627,8 @@ export default function ConnectionForm({
               label="登录密码（可选）"
               value={loginPassword}
               onChange={setLoginPassword}
-              stored={connection?.id ? loginPasswordShape : 'none'}
+              stored={storedShape('loginPassword', loginPasswordShape, Boolean(connection?.id))}
+              envRef={storedEnvRef('loginPassword')}
               placeholder={
                 connection?.id ? '留空则保持不变' : '留空则不自动填充'
               }
@@ -631,23 +690,28 @@ export default function ConnectionForm({
             label="堡垒机密码"
             value={bastionPassword}
             onChange={setBastionPassword}
-            stored={
-              connection?.id && connectionType === 'bastion'
-                ? bastionPasswordShape
-                : 'none'
-            }
+            stored={storedShape(
+              'bastionPassword',
+              bastionPasswordShape,
+              Boolean(connection?.id) && connectionType === 'bastion',
+            )}
+            envRef={storedEnvRef('bastionPassword')}
             placeholder={connection?.id ? '留空则保持不变' : '登录密码'}
+            onClear={
+              connection?.id ? () => void clearBastionPassword() : undefined
+            }
           />
 
           <SecretInput
             label="OTP 种子（可选，base32）"
             value={bastionOtpSeed}
             onChange={setBastionOtpSeed}
-            stored={
-              connection?.id && connectionType === 'bastion'
-                ? bastionOtpSeedShape
-                : 'none'
-            }
+            stored={storedShape(
+              'bastionOtpSeed',
+              bastionOtpSeedShape,
+              Boolean(connection?.id) && connectionType === 'bastion',
+            )}
+            envRef={storedEnvRef('bastionOtpSeed')}
             placeholder="有则自动算验证码，没有则连接时手输"
             onClear={
               connection?.id ? () => void clearBastionOtpSeed() : undefined
@@ -787,9 +851,12 @@ export default function ConnectionForm({
                 label="密码"
                 value={jumpPassword}
                 onChange={setJumpPassword}
-                stored={
-                  connection?.id && useJump ? jumpPasswordShape : 'none'
-                }
+                stored={storedShape(
+                  'jumpPassword',
+                  jumpPasswordShape,
+                  Boolean(connection?.id) && useJump,
+                )}
+                envRef={storedEnvRef('jumpPassword')}
                 placeholder={
                   connection?.id ? '留空则保持不变' : '跳板机密码'
                 }
@@ -854,11 +921,12 @@ export default function ConnectionForm({
                   label="密钥密码（可选）"
                   value={jumpPassphrase}
                   onChange={setJumpPassphrase}
-                  stored={
-                    connection?.id && useJump
-                      ? jumpPassphraseShape
-                      : 'none'
-                  }
+                  stored={storedShape(
+                    'jumpPassphrase',
+                    jumpPassphraseShape,
+                    Boolean(connection?.id) && useJump,
+                  )}
+                  envRef={storedEnvRef('jumpPassphrase')}
                   placeholder={
                     connection?.id ? '留空则保持不变' : '私钥 passphrase'
                   }

@@ -10,6 +10,12 @@ connections	connections / * / bastionHost	shared
 connections	connections / * / bastionPort	shared
 connections	connections / * / bastionUsername	shared
 connections	connections / * / connectionType	shared
+connections	connections / * / credentialRefs / bastionOtpSeed	shared
+connections	connections / * / credentialRefs / bastionPassword	shared
+connections	connections / * / credentialRefs / jumpPassphrase	shared
+connections	connections / * / credentialRefs / jumpPassword	shared
+connections	connections / * / credentialRefs / keyPassphrase	shared
+connections	connections / * / credentialRefs / loginPassword	shared
 connections	connections / * / group	shared
 connections	connections / * / host	shared
 connections	connections / * / id	shared
@@ -19,6 +25,7 @@ connections	connections / * / jumpKeyId	shared
 connections	connections / * / jumpKeyPath	local
 connections	connections / * / jumpPort	shared
 connections	connections / * / jumpUsername	shared
+connections	connections / * / keepAlive	shared
 connections	connections / * / keyId	shared
 connections	connections / * / keyPath	local
 connections	connections / * / lastConnected	local

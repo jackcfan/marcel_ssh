@@ -31,6 +31,7 @@ import type {
   ActiveMessagesResult,
   AppBootstrapData,
   ConnectionConfig,
+  CredentialRefKind,
   SavedConnection,
   StoredKeyMeta,
   KeyOriginStatus,
@@ -897,7 +898,7 @@ export type StoredSecretKind =
  * 已保存凭证的形态：`none` = 没存过，`plain` = 普通值，`env` = `${变量}` 引用。
  *
  * 只取形态、不取内容——密码原文永远不出后端；表单靠它决定输入框回显 `********`
- * 还是 `${********}`。
+ * 还是按环境变量引用显示。
  */
 export type StoredSecretShape = "none" | "plain" | "env";
 
@@ -1017,6 +1018,14 @@ export async function hasBastionOtpSeed(connectionId: string): Promise<boolean> 
 
 export async function deleteBastionOtpSeed(connectionId: string): Promise<void> {
   return invoke("config_delete_bastion_otp_seed", { connectionId });
+}
+
+/** 清除一条连接的某个凭据：同时移除连接配置里的纯引用与密钥链槽位。 */
+export async function clearConnectionCredential(
+  connectionId: string,
+  kind: CredentialRefKind,
+): Promise<void> {
+  return invoke("config_clear_connection_credential", { connectionId, kind });
 }
 
 /** 复制连接时把原连接的密钥（密码/口令/OTP 种子等）复制到新连接，只补空缺不覆盖。 */

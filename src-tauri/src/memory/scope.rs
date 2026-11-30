@@ -198,6 +198,7 @@ mod tests {
             target_account: None,
             tags: vec![],
             keep_alive: false,
+            credential_refs: Default::default(),
         }
     }
 

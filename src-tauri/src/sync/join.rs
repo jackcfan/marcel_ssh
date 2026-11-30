@@ -58,13 +58,15 @@ fn cloud_connection_keys(
     out
 }
 
-/// 本机连接里和云端重复的：从 `local_doc` 删掉，返回 `(本机 id, 云端 id)`。
+/// 本机连接里和云端重复的：从 `local_doc` 删掉，返回 `(本机 id, 云端 id, 引用)`。
 ///
-/// 一条云端连接最多认领一条本机连接；id 相同的不算重复（同一条）。
+/// 一条云端连接最多认领一条本机连接；id 相同的不算重复（同一条）。第三个元素是被弃
+/// 连接对象里的 `credentialRefs`——调用方要在云端连接物化之后把它补到云端 id 上，
+/// 否则新设备上的引用会随本机连接一起消失。
 pub fn reconcile_connections(
     local_doc: &mut Value,
     cloud_visible: &BTreeMap<Path, Value>,
-) -> Vec<(String, String)> {
+) -> Vec<(String, String, BTreeMap<String, String>)> {
     let cloud = cloud_connection_keys(cloud_visible);
     if cloud.is_empty() {
         return Vec::new();
@@ -110,11 +112,22 @@ pub fn reconcile_connections(
         });
         if let Some((cloud_id, _)) = twin {
             claimed.insert(cloud_id.clone());
-            pairs.push((id.to_string(), cloud_id.clone()));
+            let mut refs: BTreeMap<String, String> = conn
+                .get("credentialRefs")
+                .and_then(Value::as_object)
+                .map(|m| {
+                    m.iter()
+                        .filter_map(|(k, v)| v.as_str().map(|s| (k.clone(), s.to_string())))
+                        .collect()
+                })
+                .unwrap_or_default();
+            // 搬运前与保存/落地同一口径净化：不把脏值带到云端 id 名下。
+            crate::config::credential_refs::sanitize(&mut refs);
+            pairs.push((id.to_string(), cloud_id.clone(), refs));
         }
     }
     if !pairs.is_empty() {
-        let drop: BTreeSet<&str> = pairs.iter().map(|(l, _)| l.as_str()).collect();
+        let drop: BTreeSet<&str> = pairs.iter().map(|(l, _, _)| l.as_str()).collect();
         list.retain(|c| {
             !c.get("id")
                 .and_then(Value::as_str)
@@ -265,7 +278,14 @@ mod tests {
             {"id": "local-2", "name": "本机独有", "host": "other.net", "port": 22, "username": "root"},
         ]));
         let pairs = reconcile_connections(&mut local, &cloud);
-        assert_eq!(pairs, vec![("local-1".to_string(), "cloud-1".to_string())]);
+        assert_eq!(
+            pairs,
+            vec![(
+                "local-1".to_string(),
+                "cloud-1".to_string(),
+                BTreeMap::new()
+            )]
+        );
         let ids: Vec<&str> = local["connections"]
             .as_array()
             .unwrap()
@@ -305,6 +325,30 @@ mod tests {
         let pairs = reconcile_connections(&mut local, &cloud);
         assert_eq!(pairs.len(), 1);
         assert_eq!(local["connections"].as_array().unwrap().len(), 1);
+    }
+
+    #[test]
+    fn duplicate_refs_are_sanitized() {
+        let cloud = visible_conn("cloud-1", "Example.com", 22, "root");
+        let mut local = doc(json!([{
+            "id": "local-1",
+            "host": "example.com",
+            "port": 22,
+            "username": "root",
+            "credentialRefs": {
+                "bastionPassword": "${PW}",
+                "bastionOtpSeed": "REAL",
+                "nope": "${X}"
+            }
+        }]));
+        let pairs = reconcile_connections(&mut local, &cloud);
+        assert_eq!(pairs.len(), 1);
+        let refs = &pairs[0].2;
+        assert_eq!(refs.len(), 1, "{refs:?}");
+        assert_eq!(
+            refs.get("bastionPassword").map(String::as_str),
+            Some("${PW}")
+        );
     }
 
     #[test]

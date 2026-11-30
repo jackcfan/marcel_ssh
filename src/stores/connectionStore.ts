@@ -69,6 +69,8 @@ export const useConnectionStore = create<ConnectionState>((set, get) => ({
       await get().fetchConnections();
     } catch (err) {
       set({ error: getErrorMessage(err), loading: false });
+      // 抛给表单：保存失败时它必须停在原地，且不能再动密钥链（见 ConnectionForm）。
+      throw err;
     }
   },
 

@@ -18,6 +18,8 @@ const {
   saveBastionPassword,
   saveBastionOtpSeed,
   deleteBastionOtpSeed,
+  clearConnectionCredential,
+  getConnections,
 } = vi.hoisted(() => ({
   listKeys: vi.fn(),
   storedSecretShape: vi.fn(),
@@ -30,6 +32,8 @@ const {
   saveBastionPassword: vi.fn(),
   saveBastionOtpSeed: vi.fn(),
   deleteBastionOtpSeed: vi.fn(),
+  clearConnectionCredential: vi.fn(),
+  getConnections: vi.fn(),
 }));
 
 vi.mock('@/lib/tauri', () => ({
@@ -44,6 +48,8 @@ vi.mock('@/lib/tauri', () => ({
   saveBastionPassword,
   saveBastionOtpSeed,
   deleteBastionOtpSeed,
+  clearConnectionCredential,
+  getConnections,
   hasJumpPassword: vi.fn().mockResolvedValue(false),
   hasJumpPassphrase: vi.fn().mockResolvedValue(false),
   saveJumpPassword: vi.fn(),
@@ -163,6 +169,8 @@ beforeEach(() => {
   saveBastionPassword.mockResolvedValue(undefined);
   saveBastionOtpSeed.mockResolvedValue(undefined);
   deleteBastionOtpSeed.mockResolvedValue(undefined);
+  clearConnectionCredential.mockResolvedValue(undefined);
+  getConnections.mockResolvedValue([]);
 });
 
 afterEach(() => {
@@ -213,7 +221,7 @@ describe('私钥连接的登录密码', () => {
     expect(savePassphrase).not.toHaveBeenCalled();
   });
 
-  it('已保存时回显固定掩码，清除走 deletePassword', async () => {
+  it('已保存时回显固定掩码，清除走 clearConnectionCredential', async () => {
     storedSecret('login_password', 'plain');
     await render();
 
@@ -221,7 +229,7 @@ describe('私钥连接的登录密码', () => {
     expect(input.value).toBe('********');
     await act(async () => buttonByText('清除').click());
 
-    expect(deletePassword).toHaveBeenCalledWith('c1');
+    expect(clearConnectionCredential).toHaveBeenCalledWith('c1', 'loginPassword');
     expect(deletePassphrase).not.toHaveBeenCalled();
     expect(input.value).toBe('');
   });
@@ -238,7 +246,7 @@ describe('私钥连接的登录密码', () => {
  *
  * 以前新建连接时根本没有密码框（只有编辑模式下的「重设密码」浮层），密码被藏起来
  * 了；编辑时已保存的密码也只显示一行「已保存」，看不出有没有录。现在统一成：没录
- * 就留空，录了就回显 `********`，环境变量引用回显 `${********}`。
+ * 就留空，录了就回显 `********`，环境变量引用直接显示引用原文（`${VAR}`）。
  */
 describe('密码认证：密码输入框', () => {
   it('新建连接也提供密码输入框，填写后保存到密钥链', async () => {
@@ -255,7 +263,7 @@ describe('密码认证：密码输入框', () => {
     expect(savePassword).toHaveBeenCalledWith(expect.any(String), 'new-pw');
   });
 
-  it('新建连接可以把密码写成环境变量引用（原样存进密钥链）', async () => {
+  it('新建连接可以把密码写成环境变量引用（引用进连接配置，不进密钥链）', async () => {
     await renderNew();
     await type(inputByLabel('名称'), '测试机');
     await type(inputByLabel('主机'), '10.0.0.9');
@@ -263,7 +271,29 @@ describe('密码认证：密码输入框', () => {
     await type(inputByLabel('密码（可选）'), '${prod_password}');
     await act(async () => buttonByText('保存').click());
 
-    expect(savePassword).toHaveBeenCalledWith(expect.any(String), '${prod_password}');
+    expect(savePassword).not.toHaveBeenCalled();
+    const saved = onSave.mock.calls[onSave.mock.calls.length - 1]?.[0] as SavedConnection;
+    expect(saved.credentialRefs).toEqual({ loginPassword: '${prod_password}' });
+  });
+
+  it('从引用改成直接值：写密钥链并清掉连接里的引用', async () => {
+    await render({ ...PASSWORD_CONN, credentialRefs: { loginPassword: '${old}' } });
+    expect(inputByLabel('密码（可选）').value).toBe('${old}');
+
+    await type(inputByLabel('密码（可选）'), 'new-pw');
+    await act(async () => buttonByText('保存').click());
+
+    expect(savePassword).toHaveBeenCalledWith('c1', 'new-pw');
+    const saved = onSave.mock.calls[onSave.mock.calls.length - 1]?.[0] as SavedConnection;
+    expect(saved.credentialRefs).toBeUndefined();
+  });
+
+  it('保存时剪掉认证方式不再适用的引用', async () => {
+    await render({ ...PASSWORD_CONN, credentialRefs: { keyPassphrase: '${PK}' } });
+    await act(async () => buttonByText('保存').click());
+
+    const saved = onSave.mock.calls[onSave.mock.calls.length - 1]?.[0] as SavedConnection;
+    expect(saved.credentialRefs).toBeUndefined();
   });
 
   it('编辑时已保存的密码回显 ********（不是空框，也不再是「已保存」一行）', async () => {
@@ -277,11 +307,10 @@ describe('密码认证：密码输入框', () => {
     expect(buttonByText('清除')).toBeTruthy();
   });
 
-  it('已保存的是环境变量引用时回显 ${********}', async () => {
-    storedSecret('login_password', 'env');
-    await render(PASSWORD_CONN);
+  it('已保存的是环境变量引用时直接显示变量名（不打码）', async () => {
+    await render({ ...PASSWORD_CONN, credentialRefs: { loginPassword: '${prod_password}' } });
 
-    expect(inputByLabel('密码（可选）').value).toBe('${********}');
+    expect(inputByLabel('密码（可选）').value).toBe('${prod_password}');
   });
 
   it('聚焦后掩码让位给输入，失焦且没输入时掩码回来', async () => {
@@ -313,7 +342,7 @@ describe('密码认证：密码输入框', () => {
     await render(PASSWORD_CONN);
 
     await act(async () => buttonByText('清除').click());
-    expect(deletePassword).toHaveBeenCalledWith('c1');
+    expect(clearConnectionCredential).toHaveBeenCalledWith('c1', 'loginPassword');
     expect(inputByLabel('密码（可选）').value).toBe('');
 
     await act(async () => buttonByText('保存').click());
@@ -328,7 +357,7 @@ describe('密码认证：密码输入框', () => {
  * 现在回显掩码，留空 = 保持不变，删除只能走明确的「清除」。
  */
 describe('堡垒机：密码与 OTP 种子', () => {
-  it('已保存的 OTP 种子回显掩码，环境变量引用回显 ${********}', async () => {
+  it('已保存的 OTP 种子回显掩码', async () => {
     storedSecret('bastion_otp_seed', 'plain');
     await render(BASTION_CONN);
 
@@ -344,13 +373,13 @@ describe('堡垒机：密码与 OTP 种子', () => {
     expect(saveBastionOtpSeed).not.toHaveBeenCalled();
   });
 
-  it('清除 OTP 种子走 deleteBastionOtpSeed', async () => {
+  it('清除 OTP 种子走 clearConnectionCredential', async () => {
     storedSecret('bastion_otp_seed', 'env');
     await render(BASTION_CONN);
 
     expect(inputByLabel('OTP 种子').value).toBe('${********}');
     await act(async () => buttonByText('清除').click());
-    expect(deleteBastionOtpSeed).toHaveBeenCalledWith('b1');
+    expect(clearConnectionCredential).toHaveBeenCalledWith('b1', 'bastionOtpSeed');
   });
 });
 

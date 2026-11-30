@@ -639,6 +639,33 @@ impl AppState {
             }
         }
 
+        // 连接凭据里的旧纯 `${VAR}` 引用：从密钥链搬进连接 JSON，让它随普通配置同步。
+        // 先落盘、成功后再删密钥链；失败只记日志，密钥链原值保留。
+        {
+            let migrated = connection_store_arc
+                .mutate(|store| {
+                    // 启动兜底：清掉本机配置里可能存在的非纯引用，再迁移旧密钥链引用。
+                    crate::config::credential_refs::sanitize_connections(&mut store.connections);
+                    Ok(crate::config::credential_refs::migrate_legacy_references(
+                        &mut store.connections,
+                        &|slot| crate::config::keychain::get(slot).ok().flatten(),
+                    ))
+                })
+                .await;
+            match migrated {
+                Ok(slots) if !slots.is_empty() => {
+                    for slot in &slots {
+                        if let Err(e) = crate::config::keychain::delete(slot) {
+                            log::warn!("迁移凭据引用后删除{}失败: {}", slot.describe(), e);
+                        }
+                    }
+                    log::info!("已把 {} 条连接凭据引用迁移到连接配置", slots.len());
+                }
+                Ok(_) => {}
+                Err(e) => log::warn!("连接凭据引用迁移失败（保留密钥链原值）: {e}"),
+            }
+        }
+
         let mcp_manager = std::sync::Arc::new(McpManager::new());
         let memory = std::sync::Arc::new(crate::memory::MemoryManager::open(&config_dir));
 
@@ -1321,6 +1348,7 @@ pub fn run() {
             commands::keychain::config_save_bastion_otp_seed,
             commands::keychain::config_has_bastion_otp_seed,
             commands::keychain::config_delete_bastion_otp_seed,
+            commands::keychain::config_clear_connection_credential,
             commands::keychain::config_stored_secret_shape,
             commands::keychain::config_save_env_var_value,
             commands::keychain::config_has_env_var_value,

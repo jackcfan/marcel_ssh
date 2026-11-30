@@ -23,6 +23,12 @@ const {
   deletePassphrase,
   deletePassword,
   deleteSudoPassword,
+  saveBastionPassword,
+  saveBastionOtpSeed,
+  deleteBastionPassword,
+  deleteBastionOtpSeed,
+  clearConnectionCredential,
+  getConnections,
 } = vi.hoisted(() => ({
   listKeys: vi.fn(),
   hasPassphrase: vi.fn(),
@@ -33,6 +39,12 @@ const {
   deletePassphrase: vi.fn(),
   deletePassword: vi.fn(),
   deleteSudoPassword: vi.fn(),
+  saveBastionPassword: vi.fn(),
+  saveBastionOtpSeed: vi.fn(),
+  deleteBastionPassword: vi.fn(),
+  deleteBastionOtpSeed: vi.fn(),
+  clearConnectionCredential: vi.fn(),
+  getConnections: vi.fn(),
 }));
 
 vi.mock('@/lib/tauri', () => ({
@@ -45,6 +57,12 @@ vi.mock('@/lib/tauri', () => ({
   deletePassphrase,
   deletePassword,
   deleteSudoPassword,
+  saveBastionPassword,
+  saveBastionOtpSeed,
+  deleteBastionPassword,
+  deleteBastionOtpSeed,
+  clearConnectionCredential,
+  getConnections,
   hasJumpPassword: vi.fn().mockResolvedValue(false),
   hasJumpPassphrase: vi.fn().mockResolvedValue(false),
   saveJumpPassword: vi.fn(),
@@ -157,6 +175,12 @@ beforeEach(() => {
   deletePassphrase.mockResolvedValue(undefined);
   deletePassword.mockResolvedValue(undefined);
   deleteSudoPassword.mockResolvedValue(undefined);
+  saveBastionPassword.mockResolvedValue(undefined);
+  saveBastionOtpSeed.mockResolvedValue(undefined);
+  deleteBastionPassword.mockResolvedValue(undefined);
+  deleteBastionOtpSeed.mockResolvedValue(undefined);
+  clearConnectionCredential.mockResolvedValue(undefined);
+  getConnections.mockResolvedValue([]);
 });
 
 afterEach(() => {
@@ -211,14 +235,30 @@ describe('移动端：私钥连接的登录密码', () => {
     expect(document.body.textContent).toContain('已保存在本设备');
     await act(async () => buttonByText('清除').click());
 
-    expect(deletePassword).toHaveBeenCalledWith('c1');
+    expect(clearConnectionCredential).toHaveBeenCalledWith('c1', 'loginPassword');
     expect(deletePassphrase).not.toHaveBeenCalled();
   });
 });
 
+describe('移动端：堡垒机凭据', () => {
+  it('留空保存不会删除已保存的 OTP 种子', async () => {
+    const conn: SavedConnection = {
+      ...PRIVATE_KEY_CONN,
+      connectionType: 'bastion',
+      bastionHost: 'bastion.example.com',
+      bastionPort: 2222,
+      bastionUsername: 'gang.wu',
+    };
+    await render(conn);
+    await act(async () => buttonByText('保存').click());
+
+    expect(deleteBastionOtpSeed).not.toHaveBeenCalled();
+    expect(saveBastionOtpSeed).not.toHaveBeenCalled();
+  });
+});
+
 /** 与桌面同一条规约：sudo 密码是独立槽位，清它不能顺手清登录凭据。 */
-describe('移动端：sudo 密码的清除入口', () => {
-  it('已保存时显示并可清除，删的是 sudo 槽位', async () => {
+describe('移动端：sudo 密码的清除入口', () => {  it('已保存时显示并可清除，删的是 sudo 槽位', async () => {
     hasSudoPassword.mockResolvedValue(true);
     await render();
 
@@ -297,7 +337,7 @@ describe('切换认证方式后的「已保存 / 清除」', () => {
     expect(document.body.textContent).toContain('已保存在本设备');
     await act(async () => buttonByText('清除').click());
 
-    expect(deletePassword).toHaveBeenCalledWith('c1');
+    expect(clearConnectionCredential).toHaveBeenCalledWith('c1', 'loginPassword');
     expect(deletePassphrase).not.toHaveBeenCalled();
   });
 });

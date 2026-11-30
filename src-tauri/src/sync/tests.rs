@@ -599,6 +599,7 @@ fn conn(id: &str, name: &str, host: &str, user: &str) -> SavedConnection {
         target_account: None,
         tags: vec![],
         keep_alive: false,
+        credential_refs: Default::default(),
     }
 }
 
@@ -765,6 +766,11 @@ async fn join_merges_cloud_wins_dedupes_the_same_server_and_keeps_local_only_ite
     b.secrets
         .set(&SecretSlot::SshPassword("b1".into()), "b1-password")
         .unwrap();
+    b.edit_conn("b1", |c| {
+        c.credential_refs
+            .insert("bastionPassword".into(), "${PW}".into());
+    })
+    .await;
     b.quick
         .mutate(|s| {
             s.add("q-b".into(), qc_input("看日志", Some("b1")))
@@ -803,6 +809,17 @@ async fn join_merges_cloud_wins_dedupes_the_same_server_and_keeps_local_only_ite
         .get(&SecretSlot::SshPassword("b1".into()))
         .unwrap()
         .is_none());
+    // 引用也跟着搬到云端那条名下（否则新设备上的连接拿不到密码）
+    assert_eq!(
+        b.conn("c1")
+            .await
+            .unwrap()
+            .credential_refs
+            .get("bastionPassword")
+            .map(String::as_str),
+        Some("${PW}"),
+        "去重时 credentialRefs 跟着搬到云端 id"
+    );
     // 引用改写
     let qcs = b.adapter_doc("quickCommands");
     let session_keys: Vec<&str> = qcs["commands"]
@@ -856,6 +873,56 @@ async fn join_merges_cloud_wins_dedupes_the_same_server_and_keeps_local_only_ite
 
 /// 三种加入策略共用的场景：A 有两台服务器和一个快捷指令；B 手动加过同一台服务器（id 不同）、
 /// 一台本机独有的，还有自己的快捷指令。
+/// 机密档关着时，连接凭据里的纯引用也要随普通配置过去，并在本机用环境变量解析成功。
+#[tokio::test(flavor = "multi_thread")]
+async fn config_tier_syncs_credential_refs_without_the_secret_tier() {
+    let (mut a, mut b, _cloud) = pair().await;
+    a.add_conn("c1", "生产服务器", "1.1.1.1", "root").await;
+    a.edit_conn("c1", |c| {
+        c.credential_refs
+            .insert("bastionPassword".into(), "${PW}".into());
+    })
+    .await;
+    a.settings
+        .mutate(|s| {
+            s.environment_variables = vec![crate::config::settings::EnvironmentVariable {
+                key: "PW".into(),
+                encrypted: false,
+                value: Some("secret".into()),
+                remark: None,
+            }];
+            Ok(())
+        })
+        .await
+        .unwrap();
+
+    let (_rk, code) = a.create().await;
+    b.join_code(&code).await.unwrap();
+
+    assert!(!b.status().tiers.secret, "机密档默认关");
+    let conn = b.conn("c1").await.unwrap();
+    assert_eq!(
+        conn.credential_refs
+            .get("bastionPassword")
+            .map(String::as_str),
+        Some("${PW}"),
+        "引用随普通配置同步"
+    );
+    let settings = b.settings.read().await;
+    let raw = crate::commands::ssh::credential_value_with(
+        &conn,
+        &conn.id,
+        "bastionPassword",
+        &|_| Ok(None),
+    )
+    .unwrap()
+    .unwrap();
+    assert_eq!(
+        crate::config::env_vars::resolve(&raw, &settings).unwrap(),
+        "secret"
+    );
+}
+
 async fn strategy_pair() -> (Dev, Dev, String) {
     let (mut a, mut b, _cloud) = pair().await;
     a.add_conn("c1", "生产服务器", "1.1.1.1", "root").await;
@@ -878,6 +945,11 @@ async fn strategy_pair() -> (Dev, Dev, String) {
 
     b.add_conn("b1", "我手动加的", "1.1.1.1", "root").await;
     b.add_conn("b2", "本机独有", "9.9.9.9", "me").await;
+    b.edit_conn("b1", |c| {
+        c.credential_refs
+            .insert("bastionPassword".into(), "${PW}".into());
+    })
+    .await;
     b.secrets
         .set(&SecretSlot::SshPassword("b2".into()), "b2-password")
         .unwrap();
@@ -904,6 +976,16 @@ async fn join_with_cloud_strategy_drops_local_only_items_and_uploads_nothing_of_
     let mut ids = b.conn_ids().await;
     ids.sort();
     assert_eq!(ids, ["c1", "c2"], "以云端为准：b2 丢弃，b1 与 c1 是同一台");
+    assert_eq!(
+        b.conn("c1")
+            .await
+            .unwrap()
+            .credential_refs
+            .get("bastionPassword")
+            .map(String::as_str),
+        Some("${PW}"),
+        "以云端为准时被去重连接的引用也要搬到云端 id"
+    );
     assert_eq!(b.quick.read().await.commands.len(), 1, "只剩云端的快捷指令");
     assert_eq!(b.settings.snapshot().await.font_size, 20, "同名字段云端赢");
     // 被丢掉的连接，它的密码也一并清掉（不留孤儿凭据）
@@ -2293,6 +2375,59 @@ async fn secrets_sync_between_two_devices_and_land_in_the_keychain() {
             .unwrap()
             .is_none(),
         "B 应该跟着删"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_secret_change_made_offline_is_not_reverted_on_the_first_round_after_restart() {
+    let (mut a, mut b, _cloud) = pair().await;
+    a.rebuild_engine_with_secrets();
+    b.rebuild_engine_with_secrets();
+    a.add_conn("c1", "服务器", "1.1.1.1", "root").await;
+    let (_rk, code) = a.create().await;
+    b.join_code(&code).await.unwrap();
+    a.sync().await;
+    a.engine
+        .enable_tier("secret", true, JoinStrategy::Merge)
+        .await
+        .unwrap();
+    b.engine
+        .enable_tier("secret", true, JoinStrategy::Merge)
+        .await
+        .unwrap();
+
+    a.secrets.set(&SecretSlot::WebSearchApiKey, "v1").unwrap();
+    a.sync().await;
+    b.sync().await;
+    assert_eq!(
+        b.secrets
+            .get(&SecretSlot::WebSearchApiKey)
+            .unwrap()
+            .as_deref(),
+        Some("v1")
+    );
+
+    // 应用关闭期间改了值：本机钥匙串是 v2，基线/镜像还停在 v1。
+    a.secrets.set(&SecretSlot::WebSearchApiKey, "v2").unwrap();
+    a.rebuild_engine_with_secrets(); // 重启后首轮 capture 拿不到 DK
+
+    a.sync().await;
+    assert_eq!(
+        a.secrets
+            .get(&SecretSlot::WebSearchApiKey)
+            .unwrap()
+            .as_deref(),
+        Some("v2"),
+        "首轮落地不能把本机新值回滚"
+    );
+    b.sync().await;
+    assert_eq!(
+        b.secrets
+            .get(&SecretSlot::WebSearchApiKey)
+            .unwrap()
+            .as_deref(),
+        Some("v2"),
+        "B 应收到新值"
     );
 }
 

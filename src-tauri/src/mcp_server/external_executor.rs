@@ -521,6 +521,7 @@ impl ExternalExecutor {
                     target_account: None,
                     tags: vec![],
                     keep_alive: false,
+                    credential_refs: Default::default(),
                 });
             })
             .await;
@@ -991,6 +992,7 @@ mod tests {
             target_account: None,
             tags,
             keep_alive: false,
+            credential_refs: Default::default(),
         }
     }
 
@@ -1167,6 +1169,7 @@ mod tests {
                     target_account: None,
                     tags: vec![],
                     keep_alive: false,
+                    credential_refs: Default::default(),
                 });
             })
             .await;

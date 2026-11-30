@@ -379,6 +379,8 @@ impl<'a> ConfigStreamDriver<'a> {
         #[derive(Default)]
         struct Scratch {
             dedupe: Vec<(String, String)>,
+            /// 被弃本机连接里的凭据引用（云端 id → refs），等云端连接物化后补进去。
+            dedupe_refs: Vec<(String, BTreeMap<String, String>)>,
             warnings: Vec<GuardWarning>,
             /// 加入同步时本机引用改写的落点（sync 路径 → 改写后的值）。落地之后要再确认一次。
             ref_fixes: Vec<(Path, Value)>,
@@ -407,7 +409,17 @@ impl<'a> ConfigStreamDriver<'a> {
                                     .get(key)
                                     .map(|m| m.visible())
                                     .unwrap_or_default();
-                                scratch.dedupe = reconcile_connections(&mut doc, &visible);
+                                let pairs = reconcile_connections(&mut doc, &visible);
+                                scratch.dedupe = pairs
+                                    .iter()
+                                    .map(|(local, cloud, _)| (local.clone(), cloud.clone()))
+                                    .collect();
+                                scratch.dedupe_refs = pairs
+                                    .into_iter()
+                                    .filter_map(|(_, cloud, refs)| {
+                                        (!refs.is_empty()).then_some((cloud, refs))
+                                    })
+                                    .collect();
                             }
                             if !remap.is_empty() {
                                 remap_connection_refs(key, &mut doc, &remap);
@@ -494,6 +506,59 @@ impl<'a> ConfigStreamDriver<'a> {
                                 kind: OpKind::Set(value.clone()),
                                 hlc,
                             });
+                        }
+                        if !ops.is_empty() {
+                            let mirror = ledger.mirrors.entry(key.to_string()).or_default();
+                            for op in &ops {
+                                mirror.merge(op);
+                            }
+                            ledger.dirty.mirrors.insert(key.to_string());
+                            ledger.outbox.extend(ops);
+                            ledger.dirty.outbox = true;
+                        }
+                    }
+                    // 加入同步时的连接去重：把被弃连接里的凭据引用补到云端那条名下。
+                    // 云端已有同名键则不动（云端赢）；补进去的引用用 ZERO 时钟，不跟云端抢。
+                    if join_strategy.is_some() && !scratch.dedupe_refs.is_empty() {
+                        let mut ops = Vec::new();
+                        for (cloud_id, refs) in &scratch.dedupe_refs {
+                            let Some(list) = new_doc
+                                .get_mut("connections")
+                                .and_then(Value::as_array_mut)
+                            else {
+                                break;
+                            };
+                            let Some(conn) = list.iter_mut().find(|c| {
+                                c.get("id").and_then(Value::as_str) == Some(cloud_id.as_str())
+                            }) else {
+                                continue;
+                            };
+                            let Some(obj) = conn.as_object_mut() else {
+                                continue;
+                            };
+                            let entry = obj
+                                .entry("credentialRefs".to_string())
+                                .or_insert_with(|| Value::Object(Default::default()));
+                            let Some(map) = entry.as_object_mut() else {
+                                continue;
+                            };
+                            for (kind, value) in refs {
+                                if map.contains_key(kind) {
+                                    continue;
+                                }
+                                map.insert(kind.clone(), Value::String(value.clone()));
+                                ops.push(Op {
+                                    source: key.to_string(),
+                                    path: vec![
+                                        Seg::key("connections"),
+                                        Seg::id(cloud_id.clone()),
+                                        Seg::key("credentialRefs"),
+                                        Seg::key(kind.clone()),
+                                    ],
+                                    kind: OpKind::Set(Value::String(value.clone())),
+                                    hlc: zero.clone(),
+                                });
+                            }
                         }
                         if !ops.is_empty() {
                             let mirror = ledger.mirrors.entry(key.to_string()).or_default();

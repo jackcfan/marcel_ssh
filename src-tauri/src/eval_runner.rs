@@ -681,6 +681,7 @@ fn run_job() {
                     target_account: None,
                     tags: vec![],
                     keep_alive: false,
+                    credential_refs: Default::default(),
                 });
                 Ok(())
             })

@@ -39,6 +39,36 @@ pub fn ssh_respond_credential(
 /// Build runtime jump config from a saved connection + keychain secrets.
 /// Returns `Ok(None)` when jump is not enabled.
 /// `pub(crate)`：多机操控（multi_host）静默拉起复用同一构建逻辑。
+/// 读取一条连接凭据的原始值：连接 JSON 里的纯引用优先，其次密钥链，最后 `None`。
+///
+/// 返回**未解析**的字符串（可能是 `${VAR}` 或直接值），由调用方继续
+/// `env_vars::resolve`。`read` 注入是为了单测不碰真实密钥链。
+pub(crate) fn credential_value_with(
+    saved: &SavedConnection,
+    connection_id: &str,
+    kind: &str,
+    read: &dyn Fn(&SecretSlot) -> Result<Option<String>, AppError>,
+) -> Result<Option<String>, AppError> {
+    if let Some(reference) = saved.credential_refs.get(kind) {
+        if crate::config::credential_refs::is_pure_env_ref(reference) {
+            return Ok(Some(reference.clone()));
+        }
+    }
+    match crate::config::credential_refs::slot_for(connection_id, kind) {
+        Some(slot) => read(&slot),
+        None => Ok(None),
+    }
+}
+
+/// 生产路径：用真实密钥链读取。
+pub(crate) fn credential_value(
+    saved: &SavedConnection,
+    connection_id: &str,
+    kind: &str,
+) -> Result<Option<String>, AppError> {
+    credential_value_with(saved, connection_id, kind, &|slot| keychain::get(slot))
+}
+
 pub(crate) fn build_jump_config(
     saved: &SavedConnection,
     connection_id: &str,
@@ -71,14 +101,13 @@ pub(crate) fn build_jump_config(
     let auth_method = match method {
         "withTarget" => clone_auth_method(target_auth),
         "Password" => {
-            let password = keychain::get(&SecretSlot::JumpPassword(connection_id.to_string()))?
+            let password = credential_value(saved, connection_id, "jumpPassword")?
                 .ok_or_else(|| AppError::needs_password().for_jump())?;
             let password = env_vars::resolve(&password, settings)?;
             AuthMethod::Password { password }
         }
         "PrivateKey" => {
-            let passphrase =
-                keychain::get(&SecretSlot::JumpKeyPassphrase(connection_id.to_string()))?;
+            let passphrase = credential_value(saved, connection_id, "jumpPassphrase")?;
             build_private_key_auth(
                 saved.jump_key_id.as_deref(),
                 saved.jump_key_path.as_deref(),
@@ -168,13 +197,13 @@ pub(crate) fn build_bastion_connection_config(
         .filter(|u| !u.is_empty())
         .ok_or_else(|| AppError::Config("堡垒机用户名不能为空".into()))?;
     let bastion_username = env_vars::resolve(&bastion_username, settings)?;
-    let password = keychain::get(&SecretSlot::BastionPassword(connection_id.to_string()))?
+    let password = credential_value(saved, connection_id, "bastionPassword")?
         .ok_or_else(AppError::needs_password)?;
     let password = env_vars::resolve(&password, settings)?;
     // 用户这次亲手输入的码优先于保存的种子：种子被轮换/打错时，手输一个能救回来。
     let otp = match otp_code {
         Some(code) => OtpCredential::Code { code },
-        None => match keychain::get(&SecretSlot::BastionOtpSeed(connection_id.to_string()))? {
+        None => match credential_value(saved, connection_id, "bastionOtpSeed")? {
             Some(seed) => OtpCredential::Seed {
                 seed: env_vars::resolve(&seed, settings)?,
             },
@@ -260,13 +289,13 @@ pub(crate) fn build_connect_auth_method(
 ) -> Result<AuthMethod, AppError> {
     match saved.auth_method.as_str() {
         "Password" => {
-            let password = keychain::get(&SecretSlot::SshPassword(saved.id.clone()))?
+            let password = credential_value(saved, &saved.id, "loginPassword")?
                 .ok_or_else(AppError::needs_password)?;
             let password = env_vars::resolve(&password, settings)?;
             Ok(AuthMethod::Password { password })
         }
         "PrivateKey" => {
-            let passphrase = keychain::get(&SecretSlot::SshKeyPassphrase(saved.id.clone()))?;
+            let passphrase = credential_value(saved, &saved.id, "keyPassphrase")?;
             build_private_key_auth(
                 saved.key_id.as_deref(),
                 saved.key_path.as_deref(),
@@ -711,6 +740,7 @@ mod tests {
             target_account: None,
             tags: vec![],
             keep_alive: false,
+            credential_refs: Default::default(),
         }
     }
 
@@ -781,5 +811,41 @@ mod tests {
             .unwrap();
 
         assert_eq!(jump.port, 2222);
+    }
+
+    #[test]
+    fn credential_ref_from_json_wins_over_keychain() {
+        let mut saved = saved_conn();
+        saved
+            .credential_refs
+            .insert("loginPassword".into(), "${PW}".into());
+        let raw =
+            credential_value_with(&saved, &saved.id, "loginPassword", &|_| {
+                Ok(Some("OLD".into()))
+            })
+            .unwrap();
+        assert_eq!(raw.as_deref(), Some("${PW}"));
+    }
+
+    #[test]
+    fn credential_falls_back_to_keychain_without_ref() {
+        let saved = saved_conn();
+        let raw =
+            credential_value_with(&saved, &saved.id, "loginPassword", &|_| {
+                Ok(Some("DIRECT".into()))
+            })
+            .unwrap();
+        assert_eq!(raw.as_deref(), Some("DIRECT"));
+    }
+
+    #[test]
+    fn non_pure_ref_value_is_treated_as_direct() {
+        let mut saved = saved_conn();
+        saved
+            .credential_refs
+            .insert("loginPassword".into(), "prefix${PW}".into());
+        let raw =
+            credential_value_with(&saved, &saved.id, "loginPassword", &|_| Ok(None)).unwrap();
+        assert_eq!(raw, None, "非纯引用不算引用，回落到密钥链");
     }
 }

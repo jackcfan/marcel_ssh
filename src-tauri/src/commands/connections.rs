@@ -28,6 +28,8 @@ pub async fn config_save_connection(
     if connection.id.is_empty() {
         connection.id = Uuid::new_v4().to_string();
     }
+    // 配置里只允许纯 `${VAR}` 引用；真实密码必须留在密钥链。
+    crate::config::credential_refs::sanitize_connection(&mut connection);
     let id = connection.id.clone();
 
     // 先持久化候选快照，成功后再提交内存（`mutate` 保证，失败保持旧值）。

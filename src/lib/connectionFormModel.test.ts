@@ -1,8 +1,12 @@
 import { describe, expect, it } from 'vitest';
 import {
   buildSavedConnection,
+  duplicateConnectionDraft,
+  isPureEnvRef,
   keyUsageCount,
   parsePortInput,
+  planCredentialWrites,
+  pruneCredentialRefs,
   referencedUndefinedEnvVars,
   secretSaveFailedMessage,
   shouldResetPortOnBlur,
@@ -453,5 +457,96 @@ describe('环境变量端口与软警告', () => {
     const envVars = [{ key: 'db_host' }];
     const fields = ['${db_host}', '${nope}', 'plain', 22, undefined];
     expect(referencedUndefinedEnvVars(envVars, fields)).toEqual(['nope']);
+  });
+});
+
+describe('凭据引用（credentialRefs）', () => {
+  it('isPureEnvRef 与 Rust 同口径', () => {
+    for (const ok of ['${A}', ' ${A} ', '${A}${B}', '${A} ${B}']) {
+      expect(isPureEnvRef(ok), ok).toBe(true);
+    }
+    for (const bad of ['prefix${A}', '${A}-suffix', '${A}x', '${}', '${A', 'plain', '']) {
+      expect(isPureEnvRef(bad), bad).toBe(false);
+    }
+  });
+
+  it('引用写 refs 并删密钥链，直接值反之，空值不动', () => {
+    const p = planCredentialWrites(
+      { bastionPassword: '${OLD}' },
+      { bastionPassword: '${NEW}', bastionOtpSeed: 'DIRECT', keyPassphrase: '' },
+    );
+    expect(p.refs).toEqual({ bastionPassword: '${NEW}' });
+    expect(p.writes).toEqual([{ kind: 'bastionOtpSeed', value: 'DIRECT' }]);
+    expect(p.deletes).toContain('bastionPassword');
+    expect(p.deletes).not.toContain('keyPassphrase');
+  });
+
+  it('显式清除同时删 refs 和密钥链', () => {
+    const p = planCredentialWrites({ bastionOtpSeed: '${OTP}' }, {}, ['bastionOtpSeed']);
+    expect(p.refs).toEqual({});
+    expect(p.deletes).toEqual(['bastionOtpSeed']);
+  });
+
+  it('duplicateConnectionDraft 复制引用但换新 id、清 lastConnected', () => {
+    const src: SavedConnection = {
+      id: 'c1',
+      name: '生产机',
+      host: 'h',
+      port: 22,
+      username: 'u',
+      authMethod: 'Password',
+      lastConnected: '2026-01-01T00:00:00Z',
+      credentialRefs: { bastionPassword: '${PW}' },
+    };
+    const copy = duplicateConnectionDraft(src);
+    expect(copy.id).not.toBe('c1');
+    expect(copy.name).toBe('生产机 副本');
+    expect(copy.lastConnected).toBeUndefined();
+    expect(copy.credentialRefs).toEqual({ bastionPassword: '${PW}' });
+  });
+
+  it('pruneCredentialRefs 按连接形态剪掉不适用的引用', () => {
+    const refs = {
+      loginPassword: '${L}',
+      keyPassphrase: '${K}',
+      jumpPassword: '${J}',
+      jumpPassphrase: '${JP}',
+      bastionPassword: '${B}',
+      bastionOtpSeed: '${O}',
+      unknownKind: '${U}',
+    };
+    expect(
+      pruneCredentialRefs(refs, {
+        connectionType: 'bastion',
+        authMethod: 'Password',
+        useJump: false,
+        jumpAuthMethod: 'withTarget',
+      }),
+    ).toEqual({
+      bastionPassword: '${B}',
+      bastionOtpSeed: '${O}',
+      unknownKind: '${U}',
+    });
+    expect(
+      pruneCredentialRefs(refs, {
+        connectionType: '',
+        authMethod: 'Password',
+        useJump: false,
+        jumpAuthMethod: 'withTarget',
+      }),
+    ).toEqual({ loginPassword: '${L}', unknownKind: '${U}' });
+    expect(
+      pruneCredentialRefs(refs, {
+        connectionType: '',
+        authMethod: 'PrivateKey',
+        useJump: true,
+        jumpAuthMethod: 'PrivateKey',
+      }),
+    ).toEqual({
+      loginPassword: '${L}',
+      keyPassphrase: '${K}',
+      jumpPassphrase: '${JP}',
+      unknownKind: '${U}',
+    });
   });
 });

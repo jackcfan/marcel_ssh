@@ -141,7 +141,12 @@ impl SyncDoc for ConnectionStore {
         &scopes::CONNECTIONS_RULES
     }
     fn from_sync_json(v: Value, _current: &Self) -> Result<Self, AppError> {
-        from_value_with_list(v, "connections")
+        let mut store: Self = from_value_with_list(v, "connections")?;
+        // 只允许纯 `${VAR}` 引用进配置：云端脏数据 / 旧客户端可能把真实密码塞进来。
+        for conn in &mut store.connections {
+            crate::config::credential_refs::sanitize_connection(conn);
+        }
+        Ok(store)
     }
 }
 
@@ -648,5 +653,33 @@ mod tests {
             .filter_map(|id| id.sync_key())
             .collect();
         assert_eq!(keys.len(), 6);
+    }
+
+    #[test]
+    fn synced_connections_drop_non_reference_credential_values() {
+        // 云端脏数据 / 坏客户端可能往 credentialRefs 里塞真实密码：落地时必须净化，
+        // 否则它会作为普通配置明文入库。
+        let doc = json!({
+            "connections": [{
+                "id": "c1",
+                "name": "n",
+                "host": "h",
+                "port": 22,
+                "username": "u",
+                "authMethod": "Password",
+                "credentialRefs": {
+                    "bastionPassword": "${PW}",
+                    "bastionOtpSeed": "REAL-SECRET",
+                    "nope": "${X}"
+                }
+            }]
+        });
+        let store = ConnectionStore::from_sync_json(doc, &ConnectionStore::new()).unwrap();
+        let refs = &store.connections[0].credential_refs;
+        assert_eq!(refs.len(), 1, "{refs:?}");
+        assert_eq!(
+            refs.get("bastionPassword").map(String::as_str),
+            Some("${PW}")
+        );
     }
 }

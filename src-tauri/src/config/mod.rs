@@ -1,4 +1,5 @@
 pub mod connections;
+pub mod credential_refs;
 pub mod env_vars;
 pub mod keychain;
 pub mod persist;

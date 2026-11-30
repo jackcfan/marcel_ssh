@@ -1105,6 +1105,7 @@ mod tests {
             target_account: None,
             tags: vec![],
             keep_alive: false,
+            credential_refs: Default::default(),
         };
         let conns = vec![mk("a", "web"), mk("b", "db"), mk("c", "db")];
         let cur = from_connections(&conns, Some("a"));

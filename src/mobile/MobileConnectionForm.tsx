@@ -1,15 +1,24 @@
 import { useEffect, useState, type ReactNode } from 'react';
-import type { JumpAuthMethod, SavedConnection, StoredKeyMeta } from '@/lib/types';
+import type {
+  CredentialRefKind,
+  JumpAuthMethod,
+  SavedConnection,
+  StoredKeyMeta,
+} from '@/lib/types';
 import { DEFAULT_PORT } from '@/lib/constants';
 import * as tauri from '@/lib/tauri';
 import {
   buildSavedConnection,
   keyUsageCount,
   parsePortInput,
+  planCredentialWrites,
+  pruneCredentialRefs,
   secretSaveFailedMessage,
   shouldResetPortOnBlur,
   validateConnectionForm,
 } from '@/lib/connectionFormModel';
+import { applyCredentialPlan } from '@/lib/credentialWrites';
+import { getErrorMessage } from '@/lib/errors';
 import { describeAlgorithm, shortFingerprint } from '@/lib/privateKey';
 import { portNumber } from '@/lib/privacy';
 import { useConnectionStore } from '@/stores/connectionStore';
@@ -124,6 +133,10 @@ export default function MobileConnectionForm({
   const [targetAccount, setTargetAccount] = useState('');
   const [bastionPassword, setBastionPassword] = useState('');
   const [bastionOtpSeed, setBastionOtpSeed] = useState('');
+  /** 连接 JSON 里的纯 `${VAR}` 引用（编辑时随 `connection` 一起进来）。 */
+  const [credentialRefs, setCredentialRefs] = useState<Record<string, string>>(
+    connection?.credentialRefs ?? {},
+  );
 
   const connections = useConnectionStore((s) => s.connections);
 
@@ -173,6 +186,7 @@ export default function MobileConnectionForm({
     setTargetAccount(connection?.targetAccount ?? '');
     setBastionPassword('');
     setBastionOtpSeed('');
+    setCredentialRefs(connection?.credentialRefs ?? {});
   }, [open, connection]);
 
   // 密钥库列表：进入表单时载入；密钥库浮层关闭后重载（期间可能刚导入或删过）
@@ -203,12 +217,19 @@ export default function MobileConnectionForm({
     void (async () => {
       try {
         const isPassword = authMethod === 'Password';
+        const refs = credentialRefs;
         const [has, hasLogin, sudoPassword] = await Promise.all([
-          isPassword
-            ? tauri.hasPassword(connection.id)
-            : tauri.hasPassphrase(connection.id),
+          refs[isPassword ? 'loginPassword' : 'keyPassphrase']
+            ? Promise.resolve(true)
+            : isPassword
+              ? tauri.hasPassword(connection.id)
+              : tauri.hasPassphrase(connection.id),
           // 私钥连接下这个账号只服务 sudo 自动填充（用私钥登录用不到它）
-          isPassword ? Promise.resolve(false) : tauri.hasPassword(connection.id),
+          isPassword
+            ? Promise.resolve(false)
+            : refs.loginPassword
+              ? Promise.resolve(true)
+              : tauri.hasPassword(connection.id),
           tauri.hasSudoPassword(connection.id),
         ]);
         if (!cancelled) {
@@ -223,7 +244,7 @@ export default function MobileConnectionForm({
     return () => {
       cancelled = true;
     };
-  }, [open, connection, authMethod]);
+  }, [open, connection, authMethod, credentialRefs]);
 
   // Check saved jump credentials when editing a jump-enabled connection.
   useEffect(() => {
@@ -231,9 +252,14 @@ export default function MobileConnectionForm({
     let cancelled = false;
     void (async () => {
       try {
+        const refs = credentialRefs;
         const [pw, pp] = await Promise.all([
-          tauri.hasJumpPassword(connection.id),
-          tauri.hasJumpPassphrase(connection.id),
+          refs.jumpPassword
+            ? Promise.resolve(true)
+            : tauri.hasJumpPassword(connection.id),
+          refs.jumpPassphrase
+            ? Promise.resolve(true)
+            : tauri.hasJumpPassphrase(connection.id),
         ]);
         if (!cancelled) {
           setHasJumpPassword(pw);
@@ -246,7 +272,7 @@ export default function MobileConnectionForm({
     return () => {
       cancelled = true;
     };
-  }, [open, connection]);
+  }, [open, connection, credentialRefs]);
 
   const buildSaved = (): SavedConnection =>
     buildSavedConnection({
@@ -274,6 +300,7 @@ export default function MobileConnectionForm({
       targetAddress,
       targetAccount,
       keepAlive,
+      credentialRefs,
     });
 
   const validate = (): boolean => {
@@ -309,69 +336,88 @@ export default function MobileConnectionForm({
   /** 有几条连接在用这把私钥（含作为跳板机私钥），删除前要提醒清楚。 */
   const keyUsage = (id: string) => keyUsageCount(connections, id);
 
-  /** Persist secrets to keychain (best-effort, same semantics as desktop). */
-  const persistSecrets = async (id: string) => {
+  /** 按当前表单分支收集本次输入的凭据（空 = 不提交，保持原样）。 */
+  const collectCredentialEdits = (): Partial<Record<CredentialRefKind, string>> => {
+    const edits: Partial<Record<CredentialRefKind, string>> = {};
     if (connectionType === 'bastion') {
-      if (bastionPassword) {
-        await tauri.saveBastionPassword(id, bastionPassword);
-      }
-      if (bastionOtpSeed.trim()) {
-        await tauri.saveBastionOtpSeed(id, bastionOtpSeed.trim());
-      } else if (connection?.id) {
-        await tauri.deleteBastionOtpSeed(id);
-      }
-      return;
+      if (bastionPassword) edits.bastionPassword = bastionPassword;
+      if (bastionOtpSeed.trim()) edits.bastionOtpSeed = bastionOtpSeed.trim();
+      return edits;
     }
     if (secret) {
-      if (authMethod === 'Password') {
-        await tauri.savePassword(id, secret);
-      } else if (authMethod === 'PrivateKey') {
-        await tauri.savePassphrase(id, secret);
-      }
+      if (authMethod === 'Password') edits.loginPassword = secret;
+      else if (authMethod === 'PrivateKey') edits.keyPassphrase = secret;
     }
     // 登录密码：私钥连接下它只服务 agent 的 sudo 自动填充。与密钥密码是两个
     // 密钥链账号（`{id}` vs `pk:{id}`），写串了会让 sudo 静默失效。
     if (authMethod === 'PrivateKey' && loginPassword) {
-      await tauri.savePassword(id, loginPassword);
+      edits.loginPassword = loginPassword;
     }
-    if (!useJump) {
-      // Best-effort cleanup when jump is turned off on an existing connection
-      if (connection?.id) {
-        await Promise.allSettled([
-          tauri.deleteJumpPassword(id),
-          tauri.deleteJumpPassphrase(id),
-        ]);
+    if (useJump) {
+      if (jumpAuthMethod === 'Password' && jumpPassword) {
+        edits.jumpPassword = jumpPassword;
+      } else if (jumpAuthMethod === 'PrivateKey' && jumpPassphrase) {
+        edits.jumpPassphrase = jumpPassphrase;
       }
-      return;
     }
-    if (jumpAuthMethod === 'Password' && jumpPassword) {
-      await tauri.saveJumpPassword(id, jumpPassword);
-    } else if (jumpAuthMethod === 'PrivateKey' && jumpPassphrase) {
-      await tauri.saveJumpPassphrase(id, jumpPassphrase);
+    return edits;
+  };
+
+  /** 清除某个凭据：后端同时移除连接 JSON 引用并删密钥链；成功后刷新连接列表。 */
+  const clearCredential = async (kind: CredentialRefKind): Promise<boolean> => {
+    if (!connection?.id) return false;
+    try {
+      await tauri.clearConnectionCredential(connection.id, kind);
+      setCredentialRefs((prev) => {
+        const next = { ...prev };
+        delete next[kind];
+        return next;
+      });
+      void useConnectionStore.getState().fetchConnections({ silent: true });
+      return true;
+    } catch (err) {
+      console.warn('清除已保存的凭证失败:', err);
+      return false;
     }
   };
 
   const handleSave = async () => {
     if (!validate()) return;
     const saved = buildSaved();
+    const deletes: CredentialRefKind[] = [];
+    if (connectionType !== 'bastion' && !useJump && connection?.id) {
+      deletes.push('jumpPassword', 'jumpPassphrase');
+    }
+    const plan = planCredentialWrites(credentialRefs, collectCredentialEdits(), deletes);
+    // 连接类型 / 认证方式改过之后，旧形态的引用不再适用：保存时一并剪掉。
+    const refs = pruneCredentialRefs(plan.refs, {
+      connectionType,
+      authMethod,
+      useJump,
+      jumpAuthMethod,
+    });
+    saved.credentialRefs = Object.keys(refs).length ? refs : undefined;
     setSaving(true);
-    let secretWarning: string | null = null;
     try {
+      // 先落连接 JSON（引用），成功后再动密钥链：两边互斥，顺序反了会在保存失败时
+      // 留下"引用还在 / 值已经没了"的半截状态。
       try {
-        await persistSecrets(saved.id);
+        await onSave(saved);
+      } catch (err) {
+        console.warn('保存连接失败:', err);
+        onSecretSaveError(`保存连接失败：${getErrorMessage(err)}`);
+        return;
+      }
+      try {
+        await applyCredentialPlan(saved.id, plan);
       } catch (err) {
         console.warn('保存凭证失败:', err);
         // 凭证没进密钥链这件事必须让用户知道（否则他以为已经记住了，下次又得输）。
-        // 连接本身照存——这是既有的取舍：密钥链不可用不该挡着保存/连接。
-        secretWarning = secretSaveFailedMessage('凭证', err, 'form');
+        onSecretSaveError(secretSaveFailedMessage('凭证', err, 'form'));
       }
-      await onSave(saved);
     } finally {
       setSaving(false);
     }
-    // 报给宿主放在 onSave **之后**：宿主可能在自己的 onSave 里清错误（连接列表就是），
-    // 先说再清等于没说。
-    if (secretWarning) onSecretSaveError(secretWarning);
   };
 
   const secretLabel =
@@ -580,18 +626,15 @@ export default function MobileConnectionForm({
                   type="button"
                   onClick={() =>
                     void (async () => {
-                      if (!connection?.id) return;
-                      try {
-                        if (authMethod === 'Password') {
-                          await tauri.deletePassword(connection.id);
-                        } else {
-                          await tauri.deletePassphrase(connection.id);
-                        }
+                      const ok = await clearCredential(
+                        authMethod === 'Password'
+                          ? 'loginPassword'
+                          : 'keyPassphrase',
+                      );
+                      if (ok) {
                         setHasSecret(false);
                         setSecret('');
                         setSecretDirty(false);
-                      } catch {
-                        /* keychain optional */
                       }
                     })()
                   }
@@ -639,14 +682,11 @@ export default function MobileConnectionForm({
                     type="button"
                     onClick={() =>
                       void (async () => {
-                        if (!connection?.id) return;
-                        try {
-                          await tauri.deletePassword(connection.id);
+                        const ok = await clearCredential('loginPassword');
+                        if (ok) {
                           setHasLoginPassword(false);
                           setLoginPassword('');
                           setLoginPasswordDirty(false);
-                        } catch {
-                          /* keychain optional */
                         }
                       })()
                     }
@@ -766,6 +806,21 @@ export default function MobileConnectionForm({
               autoComplete="new-password"
               className={inputClass}
             />
+            {connection?.id && (
+              <button
+                type="button"
+                onClick={() =>
+                  void (async () => {
+                    if (await clearCredential('bastionPassword')) {
+                      setBastionPassword('');
+                    }
+                  })()
+                }
+                className="mt-1 rounded-lg px-3 py-1.5 text-caption text-red-400/80 active:bg-state-soft hit-area"
+              >
+                清除已保存的密码
+              </button>
+            )}
           </Field>
 
           <Field label="OTP 种子（可选，base32）">
@@ -779,6 +834,21 @@ export default function MobileConnectionForm({
               spellCheck={false}
               className={inputClass}
             />
+            {connection?.id && (
+              <button
+                type="button"
+                onClick={() =>
+                  void (async () => {
+                    if (await clearCredential('bastionOtpSeed')) {
+                      setBastionOtpSeed('');
+                    }
+                  })()
+                }
+                className="mt-1 rounded-lg px-3 py-1.5 text-caption text-red-400/80 active:bg-state-soft hit-area"
+              >
+                清除已保存的 OTP 种子
+              </button>
+            )}
           </Field>
 
           <div className="grid grid-cols-2 gap-2">

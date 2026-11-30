@@ -1,4 +1,4 @@
-import type { JumpAuthMethod, SavedConnection } from '@/lib/types';
+import type { CredentialRefKind, JumpAuthMethod, SavedConnection } from '@/lib/types';
 import { getErrorMessage } from '@/lib/errors';
 
 /**
@@ -8,6 +8,126 @@ import { getErrorMessage } from '@/lib/errors';
  * 渲染」「状态放哪」留在各自组件**——两端 UI 形态不同（桌面 Modal + Input 组件、
  * 移动 MobileSheet + 原生 input），共享的只是这张表单背后的数据模型。
  */
+
+/** 与 Rust `credential_refs::CREDENTIAL_REF_KINDS` 同序同拼写。 */
+export const CREDENTIAL_REF_KINDS: CredentialRefKind[] = [
+  'loginPassword',
+  'keyPassphrase',
+  'jumpPassword',
+  'jumpPassphrase',
+  'bastionPassword',
+  'bastionOtpSeed',
+];
+
+/**
+ * 值是不是"纯引用"：整串只由若干 `${...}` 与空白组成。
+ *
+ * 与 Rust `credential_refs::is_pure_env_ref` 同口径：带字面量片段的
+ * （`prefix${A}`）不算，必须留在密钥链里按直接值处理。
+ */
+export function isPureEnvRef(value: string): boolean {
+  let rest = value.trim();
+  if (!rest) return false;
+  let matched = false;
+  while (rest) {
+    rest = rest.trimStart();
+    if (!rest) return matched;
+    if (!rest.startsWith('${')) return false;
+    const end = rest.indexOf('}', 2);
+    if (end === -1) return false;
+    if (end === 2) return false; // `${}` 不是变量名
+    matched = true;
+    rest = rest.slice(end + 1);
+  }
+  return matched;
+}
+
+export interface CredentialPlan {
+  /** 新的 `credentialRefs`（空对象表示不写这个字段）。 */
+  refs: Record<string, string>;
+  /** 要写进密钥链的直接值。 */
+  writes: Array<{ kind: CredentialRefKind; value: string }>;
+  /** 要从密钥链删掉的槽位。 */
+  deletes: CredentialRefKind[];
+}
+
+/**
+ * 按"空 = 不动、纯引用与直接值二选一"算出本次保存要做的三件事。
+ *
+ * - 显式 `deletes`（用户点了清除、或关闭了跳板机）先删 refs；
+ * - 非空输入是纯引用 → 写 refs、删密钥链；
+ * - 非空输入是直接值 → 写密钥链、删 refs；
+ * - 空输入 → 两边都不动。
+ */
+export function planCredentialWrites(
+  existingRefs: Record<string, string> | undefined,
+  edits: Partial<Record<CredentialRefKind, string>>,
+  deletes: CredentialRefKind[] = [],
+): CredentialPlan {
+  const refs: Record<string, string> = { ...(existingRefs ?? {}) };
+  const plan: CredentialPlan = { refs, writes: [], deletes: [...deletes] };
+  for (const kind of deletes) delete refs[kind];
+  for (const kind of CREDENTIAL_REF_KINDS) {
+    const value = edits[kind];
+    if (!value) continue;
+    if (isPureEnvRef(value)) {
+      refs[kind] = value;
+      if (!plan.deletes.includes(kind)) plan.deletes.push(kind);
+    } else {
+      delete refs[kind];
+      plan.writes.push({ kind, value });
+    }
+  }
+  return plan;
+}
+
+/** 连接形态：决定哪些凭据 kind 还适用。 */
+export interface CredentialShape {
+  connectionType: string;
+  authMethod: string;
+  useJump: boolean;
+  jumpAuthMethod: JumpAuthMethod;
+}
+
+/** 当前形态下真正会用到的凭据 kind。 */
+export function applicableCredentialKinds(
+  shape: CredentialShape,
+): Set<CredentialRefKind> {
+  const allowed = new Set<CredentialRefKind>();
+  if (shape.connectionType === 'bastion') {
+    allowed.add('bastionPassword');
+    allowed.add('bastionOtpSeed');
+    return allowed;
+  }
+  // 密码登录用它登录；私钥登录时它是 agent 跑 sudo 时借用的登录密码。
+  allowed.add('loginPassword');
+  if (shape.authMethod === 'PrivateKey') allowed.add('keyPassphrase');
+  if (shape.useJump) {
+    if (shape.jumpAuthMethod === 'Password') allowed.add('jumpPassword');
+    else if (shape.jumpAuthMethod === 'PrivateKey') allowed.add('jumpPassphrase');
+  }
+  return allowed;
+}
+
+/**
+ * 保存前按连接形态剪掉不再适用的引用。
+ *
+ * 未知 kind 原样保留（可能是更新版本加的字段，本版本不该吞掉）。
+ */
+export function pruneCredentialRefs(
+  refs: Record<string, string>,
+  shape: CredentialShape,
+): Record<string, string> {
+  const allowed = applicableCredentialKinds(shape);
+  const out: Record<string, string> = {};
+  for (const [kind, value] of Object.entries(refs)) {
+    const known = (CREDENTIAL_REF_KINDS as readonly string[]).includes(kind);
+    if (!known || allowed.has(kind as CredentialRefKind)) {
+      out[kind] = value;
+    }
+  }
+  return out;
+}
 
 /** 表单里参与校验的那部分字段（两端组件的 useState 同名同义）。 */
 export interface ConnectionFormValues {
@@ -127,6 +247,8 @@ export interface ConnectionFormDraft {
   tags: string[];
   /** 自动保活：开启后后端起 3 分钟心跳。 */
   keepAlive: boolean;
+  /** 当前连接已有的纯引用（编辑模式）；保存时与本次输入合并。 */
+  credentialRefs?: Record<string, string>;
 }
 
 /**
@@ -139,6 +261,10 @@ export interface ConnectionFormDraft {
  * - 编辑时目标主机未改就继承自动识别的远端系统；改主机则清掉旧标识
  */
 export function buildSavedConnection(draft: ConnectionFormDraft): SavedConnection {
+  const credentialRefs =
+    draft.credentialRefs && Object.keys(draft.credentialRefs).length > 0
+      ? draft.credentialRefs
+      : undefined;
   if (draft.connectionType === 'bastion') {
     const bastionHost = draft.bastionHost.trim();
     const bastionUsername = draft.bastionUsername.trim();
@@ -162,6 +288,7 @@ export function buildSavedConnection(draft: ConnectionFormDraft): SavedConnectio
       targetAccount: targetAccount || undefined,
       tags: draft.tags.map((t) => t.trim()).filter(Boolean),
       keepAlive: draft.keepAlive || undefined,
+      credentialRefs,
     };
   }
   const host = draft.host.trim();
@@ -198,6 +325,17 @@ export function buildSavedConnection(draft: ConnectionFormDraft): SavedConnectio
         : undefined,
     tags: draft.tags.map((t) => t.trim()).filter(Boolean),
     keepAlive: draft.keepAlive || undefined,
+    credentialRefs,
+  };
+}
+
+/** 复制一条连接：新 id、名字加「副本」、清掉上次连接时间；引用与其它字段原样带走。 */
+export function duplicateConnectionDraft(conn: SavedConnection): SavedConnection {
+  return {
+    ...conn,
+    id: crypto.randomUUID(),
+    name: `${conn.name} 副本`,
+    lastConnected: undefined,
   };
 }
 

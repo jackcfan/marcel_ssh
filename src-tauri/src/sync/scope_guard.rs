@@ -15,7 +15,7 @@
 //! （`Option::None`、空 `Vec`），只看真实数据会漏掉所有可选字段——而它们恰恰是最容易
 //! 藏着本机路径（`keyPath`）和窗口尺寸的那一类。
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 
 use serde_json::Value;
 
@@ -163,6 +163,14 @@ fn connections_sample() -> Value {
         target_account: None,
         tags: vec![],
         keep_alive: false,
+        credential_refs: BTreeMap::from([
+            ("loginPassword".to_string(), "${LOGIN}".to_string()),
+            ("keyPassphrase".to_string(), "${PK}".to_string()),
+            ("jumpPassword".to_string(), "${JUMP}".to_string()),
+            ("jumpPassphrase".to_string(), "${JUMPPK}".to_string()),
+            ("bastionPassword".to_string(), "${PW}".to_string()),
+            ("bastionOtpSeed".to_string(), "${OTP}".to_string()),
+        ]),
     });
     serde_json::to_value(&store).expect("连接可序列化")
 }

@@ -906,6 +906,7 @@ async fn saved_connection_connector_resolves_env_vars_from_real_settings() {
         target_account: None,
         tags: vec![],
         keep_alive: false,
+        credential_refs: Default::default(),
     });
     let connections = JsonStore::new(dir.path(), store, None);
 

@@ -1,5 +1,8 @@
+use tauri::State;
+
 use crate::config::keychain::{self, SecretSlot};
 use crate::error::AppError;
+use crate::AppState;
 
 /// Save a password for a connection into the OS keychain.
 #[tauri::command]
@@ -141,6 +144,35 @@ pub async fn config_has_bastion_otp_seed(connection_id: String) -> Result<bool, 
 #[tauri::command]
 pub async fn config_delete_bastion_otp_seed(connection_id: String) -> Result<(), AppError> {
     keychain::delete(&SecretSlot::BastionOtpSeed(connection_id))
+}
+
+/// 清除一条连接的某个凭据：从连接配置里移除纯引用 + 删密钥链槽位。
+///
+/// **先落盘引用移除、成功后删密钥链**：反过来的话，文档保存失败会留下"引用还在、
+/// 值已经没了"的半截状态。环境变量本身不动（用户可能在别处还用它）。
+#[tauri::command]
+pub async fn config_clear_connection_credential(
+    state: State<'_, AppState>,
+    connection_id: String,
+    kind: String,
+) -> Result<(), AppError> {
+    let Some(slot) = crate::config::credential_refs::slot_for(&connection_id, &kind) else {
+        return Err(AppError::Config(format!("未知的凭据类型：{kind}")));
+    };
+    state
+        .connection_store
+        .mutate(|store| {
+            if let Some(conn) = store
+                .connections
+                .iter_mut()
+                .find(|c| c.id == connection_id)
+            {
+                crate::config::credential_refs::remove_ref(conn, &kind);
+            }
+            Ok(())
+        })
+        .await?;
+    keychain::delete(&slot)
 }
 
 /// 表单回显用：已保存凭证的形态。

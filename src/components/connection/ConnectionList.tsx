@@ -15,6 +15,7 @@ import {
   toggledCollapsedGroups,
 } from '@/lib/connectionGroups';
 import { createConnectFlow } from '@/lib/connectFlow';
+import { duplicateConnectionDraft } from '@/lib/connectionFormModel';
 import type { SavedConnection } from '@/lib/types';
 import {
   groupConnections,
@@ -829,12 +830,7 @@ export default function ConnectionList() {
   /** 复制一条连接：用一份新 id 打开表单（预填原值），保存后连同密钥成为新连接。 */
   const duplicateConnection = (conn: SavedConnection) => {
     setDuplicateSourceId(conn.id);
-    setEditingConnection({
-      ...conn,
-      id: crypto.randomUUID(),
-      name: `${conn.name} 副本`,
-      lastConnected: undefined,
-    });
+    setEditingConnection(duplicateConnectionDraft(conn));
     setFormOpen(true);
     closeContextMenu();
   };

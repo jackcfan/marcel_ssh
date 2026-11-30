@@ -442,19 +442,29 @@ async fn answer(
             } else if let (Some(app), Some(id)) = (app, &conn.connection_id) {
                 // A saved connection can be edited while its old session is still open.
                 let state = app.state::<crate::AppState>();
-                let same_target = state
+                let saved = state
                     .connection_store
                     .read()
                     .await
                     .get_by_id(id)
-                    .is_some_and(|c| {
-                        c.host == conn.host && c.port.resolve().map_or(false, |p| p == conn.port) && c.username == conn.username
+                    .cloned()
+                    .filter(|c| {
+                        c.host == conn.host
+                            && c.port.resolve().map_or(false, |p| p == conn.port)
+                            && c.username == conn.username
                     });
-                if same_target {
-                    password = keychain::get(&SecretSlot::SshPassword(id.clone()))
-                        .ok()
-                        .flatten()
-                        .map(Zeroizing::new);
+                if let Some(saved) = saved {
+                    let settings = state.settings.read().await;
+                    password = crate::commands::ssh::credential_value_with(
+                        &saved,
+                        id,
+                        "loginPassword",
+                        &|slot| keychain::get(slot),
+                    )
+                    .ok()
+                    .flatten()
+                    .and_then(|raw| crate::config::env_vars::resolve(&raw, &settings).ok())
+                    .map(Zeroizing::new);
                 }
             }
         }
