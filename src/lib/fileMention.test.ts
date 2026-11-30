@@ -39,12 +39,22 @@ describe('extractMentionToken', () => {
     expect(extractMentionToken('@a/b c', 3)).toEqual({ start: 0, end: 4, typed: 'a/' });
   });
 
-  it('accepts an absolute @ token right after Chinese text, but not a relative one', () => {
-    expect(extractMentionToken('看看@/data', 8)).toEqual({
-      start: 2,
-      end: 8,
+  it('requires @ to follow the start, whitespace, or punctuation', () => {
+    expect(extractMentionToken('@/boot/', 7)).toEqual({ start: 0, end: 7, typed: '/boot/' });
+    expect(extractMentionToken('hello @/boot/', 13)).toEqual({
+      start: 6,
+      end: 13,
+      typed: '/boot/',
+    });
+    expect(extractMentionToken('看看，@/data', 9)).toEqual({
+      start: 3,
+      end: 9,
       typed: '/data',
     });
+    expect(extractMentionToken('(@/data', 7)).toEqual({ start: 1, end: 7, typed: '/data' });
+
+    expect(extractMentionToken('abc@/boot/', 10)).toBeNull();
+    expect(extractMentionToken('看看@/data', 8)).toBeNull();
     expect(extractMentionToken('看看@data', 7)).toBeNull();
   });
 });

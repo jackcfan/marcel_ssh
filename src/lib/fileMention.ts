@@ -26,9 +26,9 @@ export interface MentionInsertion {
 /**
  * 取光标前文本，若以 `@` + 非空白串结尾则返回该 token。
  *
- * 为避免邮箱、代码里的 `@` 误触发，`@` 位于行首或空白后的情况下才接受；唯一
- * 例外是 token 以 `/` 开头（绝对路径引用），此时允许紧贴中文等非空白字符——
- * 否则「看看@/data」这种中文句子后直接输入永远不触发。
+ * `@` 只有在行首、空白后或标点后才算补全起点：`abc@/boot/`、`看看@/data`
+ * 里的 `@` 紧贴文字，不触发；`，@/data`、`(@/data`、` @/data` 可以。
+ * 这样邮箱、代码里的 `@` 不会误触发，也不会在普通单词中间冒出候选面板。
  *
  * `typed` 只取光标前的部分，而 `end` 覆盖光标后仍然是非空白的整段，保证补全
  * 会替换整个 token。
@@ -40,7 +40,7 @@ export function extractMentionToken(text: string, caret: number): MentionToken |
   const typed = before.slice(start + 1);
   if (/\s/.test(typed)) return null;
   const previous = start > 0 ? before[start - 1] : '';
-  if (previous && !/\s/.test(previous) && !typed.startsWith('/')) return null;
+  if (previous && !/[\s\p{P}]/u.test(previous)) return null;
   let end = start + 1;
   while (end < text.length && !/\s/.test(text[end])) end += 1;
   return { start, end, typed };
