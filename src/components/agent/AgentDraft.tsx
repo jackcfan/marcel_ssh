@@ -12,10 +12,11 @@ type Props = Omit<TextareaHTMLAttributes<HTMLTextAreaElement>, 'value' | 'onChan
   draftKey: string;
   maxHeight: number;
   onTyping?: () => void;
+  onDraftChange?: (value: string, caret: number) => void;
 };
 
 export const AgentTextarea = forwardRef<HTMLTextAreaElement, Props>(
-  function AgentTextarea({ draftKey, maxHeight, rows, onTyping, ...props }, forwardedRef) {
+  function AgentTextarea({ draftKey, maxHeight, rows, onTyping, onDraftChange, ...props }, forwardedRef) {
     const draft = useAgentDraftStore((s) => (s.drafts[draftKey] ?? EMPTY_DRAFT).text);
     const setDraft = useAgentDraftStore((s) => s.setText);
     const ref = useRef<HTMLTextAreaElement | null>(null);
@@ -94,6 +95,7 @@ export const AgentTextarea = forwardRef<HTMLTextAreaElement, Props>(
         // 桌面与手机的 Agent 输入框都经这里：「至尊无敌特效」只需接这一处
         celebrateTyping(event.target, draft, event.target.value);
         setDraft(draftKey, event.target.value);
+        onDraftChange?.(event.target.value, event.target.selectionStart ?? event.target.value.length);
         onTyping?.();
       }}
     />;
