@@ -57,12 +57,15 @@ export function readPathMemory(): PathMemory {
   }
 }
 
-/** 纯函数：按取值顺序决定初始目录。 */
-export function resolveRememberedPath(
+/**
+ * 纯函数：按取值顺序决定目录，没有任何记忆时返回 null。
+ * `memory` 可注入（已有记忆的场景 / 测试），缺省读本机记忆。
+ */
+export function lookupRememberedPath(
   connectionKey: string | null,
-  memory: PathMemory,
   legacy: LegacyPathSettings,
-): string {
+  memory: PathMemory = readPathMemory(),
+): string | null {
   if (connectionKey) {
     const own = memory.byConnection[connectionKey];
     if (usable(own)) return own;
@@ -71,7 +74,16 @@ export function resolveRememberedPath(
   }
   if (usable(memory.last)) return memory.last;
   if (usable(legacy.fileManagerPath)) return legacy.fileManagerPath;
-  return '/';
+  return null;
+}
+
+/** 纯函数：同 `lookupRememberedPath`，没有任何记忆时退回根目录 `/`。 */
+export function resolveRememberedPath(
+  connectionKey: string | null,
+  memory: PathMemory,
+  legacy: LegacyPathSettings,
+): string {
+  return lookupRememberedPath(connectionKey, legacy, memory) ?? '/';
 }
 
 /** 面板初始化时调用：这个连接上次停在哪个目录。 */
