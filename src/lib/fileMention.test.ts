@@ -38,6 +38,15 @@ describe('extractMentionToken', () => {
   it('replaces the whole token when the caret sits inside it', () => {
     expect(extractMentionToken('@a/b c', 3)).toEqual({ start: 0, end: 4, typed: 'a/' });
   });
+
+  it('accepts an absolute @ token right after Chinese text, but not a relative one', () => {
+    expect(extractMentionToken('看看@/data', 8)).toEqual({
+      start: 2,
+      end: 8,
+      typed: '/data',
+    });
+    expect(extractMentionToken('看看@data', 7)).toBeNull();
+  });
 });
 
 describe('resolveMentionTarget', () => {

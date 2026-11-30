@@ -23,20 +23,24 @@ export interface MentionInsertion {
   keepOpen: boolean;
 }
 
-const MENTION_BEFORE_RE = /(^|\s)@([^\s]*)$/;
-
 /**
- * 取光标前文本，若以「行首/空白 + @ + 非空白串」结尾则返回该 token。
+ * 取光标前文本，若以 `@` + 非空白串结尾则返回该 token。
  *
- * 行首或空白后的判断避免邮箱、代码里的 `@` 误触发；`typed` 只取光标前的部分，
- * 而 `end` 覆盖光标后仍然是非空白的整段，保证补全会替换整个 token。
+ * 为避免邮箱、代码里的 `@` 误触发，`@` 位于行首或空白后的情况下才接受；唯一
+ * 例外是 token 以 `/` 开头（绝对路径引用），此时允许紧贴中文等非空白字符——
+ * 否则「看看@/data」这种中文句子后直接输入永远不触发。
+ *
+ * `typed` 只取光标前的部分，而 `end` 覆盖光标后仍然是非空白的整段，保证补全
+ * 会替换整个 token。
  */
 export function extractMentionToken(text: string, caret: number): MentionToken | null {
   const before = text.slice(0, caret);
-  const match = MENTION_BEFORE_RE.exec(before);
-  if (!match) return null;
-  const typed = match[2];
-  const start = before.length - typed.length - 1;
+  const start = before.lastIndexOf('@');
+  if (start < 0) return null;
+  const typed = before.slice(start + 1);
+  if (/\s/.test(typed)) return null;
+  const previous = start > 0 ? before[start - 1] : '';
+  if (previous && !/\s/.test(previous) && !typed.startsWith('/')) return null;
   let end = start + 1;
   while (end < text.length && !/\s/.test(text[end])) end += 1;
   return { start, end, typed };
