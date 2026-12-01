@@ -188,7 +188,10 @@ class TerminalInstanceManager {
 
   create(sessionId: string): TerminalInstance {
     const container = document.createElement('div');
-    container.className = 'absolute inset-0 p-1 cursor-text';
+    // 不用 p-1：FitAddon 只看父元素的 border-box 高度，容器的 padding 会被它
+    // 漏算（多算出一行）。留白改挂在 .xterm 自身上（见 mountTerminal），
+    // 容器只负责把画面推到贴底。
+    container.className = 'absolute inset-0 flex flex-col cursor-text';
     container.style.display = 'none';
 
     const now = Date.now();
@@ -303,6 +306,17 @@ class TerminalInstanceManager {
     terminal.loadAddon(searchAddon);
     terminal.loadAddon(webLinksAddon);
     terminal.open(container);
+
+    // 画面贴底：FitAddon 会把 .xterm 自己的 padding 从可用高度里扣掉，所以把
+    // 四周留白挪到这里后，行数天然不会顶到容器底边；margin-top:auto 再把
+    // 剩下的零头留在顶部（和终端底色同色，看不出来）。这样最后一行与容器底
+    // 之间恒为 4px，底部按钮栏的上留白就能精确控制「shell 输入行」的呼吸空间。
+    const xtermElement = terminal.element;
+    if (xtermElement) {
+      xtermElement.style.padding = '4px';
+      xtermElement.style.marginTop = 'auto';
+      xtermElement.style.flexShrink = '0';
+    }
 
     instance.terminal = terminal;
     instance.fitAddon = fitAddon;

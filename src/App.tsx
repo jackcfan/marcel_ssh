@@ -62,6 +62,7 @@ import { initPluginIpc } from '@/plugins/pluginIpc';
 import { ensurePluginRegistryListener } from '@/stores/pluginStore';
 import { initRegionBridge, notifyNavChange } from '@/plugins/injection';
 import { hydrateBootstrapData } from '@/lib/bootstrap';
+import { resolveNavRailClick } from '@/lib/navRailClick';
 
 const lazyCache = new Map<string, LazyExoticComponent<ComponentType>>();
 
@@ -846,12 +847,18 @@ export default function App() {
   }, [settingsLoaded]);
 
   const handleNavChange = (id: string) => {
-    if (id === activeId) return;
+    const p = providers.find((x) => x.id === id);
+    const action = resolveNavRailClick({ id, activeId, sidebarOpen, provider: p });
+    if (action.kind === 'none') return;
+    // 点当前侧栏项：与标题栏按钮同一套落盘路径，翻转左侧栏（含收起补间）。
+    if (action.kind === 'toggle-sidebar') {
+      persistWorkspaceLayout({ sidebarOpen: !sidebarOpen });
+      return;
+    }
 
     setActiveId(id);
     notifyNavChange(activeId, id);
-    const p = providers.find((x) => x.id === id);
-    if (p && p.mount === 'sidebar' && !sidebarOpen) {
+    if (action.openSidebar) {
       persistWorkspaceLayout({ sidebarOpen: true });
     }
   };

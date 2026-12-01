@@ -69,6 +69,20 @@ describe('ContextMenu 版式', () => {
       expect(button.classList.contains('rounded-md')).toBe(true);
     }
   });
+
+  it('实色材质不套玻璃层，自带描边与阴影（终端菜单用：画布上的玻璃层会丢悬停高亮）', async () => {
+    const el = await render({ material: 'solid' });
+    expect(el.classList.contains('surface-glass')).toBe(false);
+    expect(el.classList.contains('bg-surface-overlay')).toBe(true);
+    expect(el.classList.contains('border')).toBe(true);
+    expect(el.classList.contains('shadow-overlay')).toBe(true);
+  });
+
+  it('菜单行悬停用 fill 填充，不用与菜单底同色的 state-soft', async () => {
+    await render();
+    expect(buttons()[0].classList.contains('hover:bg-fill')).toBe(true);
+    expect(buttons()[0].classList.contains('hover:bg-state-soft')).toBe(false);
+  });
 });
 
 describe('ContextMenu 扩展项', () => {

@@ -65,5 +65,7 @@ export default function TerminalContextMenu({
     { label: '清屏', onClick: onClearScreen },
   ];
 
-  return <ContextMenu x={request.x} y={request.y} items={items} onClose={onClose} />;
+  // 实色底：菜单下面是持续重绘的 xterm WebGL canvas，玻璃底的 backdrop 会被反复
+  // 重采样，WebView2 局部重绘时丢掉菜单项的悬停高亮（高亮一闪就消失）。
+  return <ContextMenu x={request.x} y={request.y} material="solid" items={items} onClose={onClose} />;
 }

@@ -223,11 +223,14 @@ export default function TabBar() {
           </button>
         </div>
       )}
+      {/* 顶部条不再用下沉黑底：与 Agent 面板头部同为 surface，靠同一条
+          border-b 收口，两栏在顶部连成一条。h-8 与 AgentPanelHeader 同高，
+          标签 h-7 居中，底缘对齐。 */}
       <div
         ref={scrollerRef}
-        className="flex items-end bg-surface-sunken overflow-x-auto pt-1 px-1"
+        className="flex h-8 items-center bg-surface overflow-x-auto border-b border-edge-subtle px-1"
       >
-        <div className="flex items-end gap-0.5">
+        <div className="flex items-center gap-0.5">
           {sessionList.map((session) => {
             const isActive = session.id === activeSessionId;
             const label = labelOf(session);
@@ -280,14 +283,14 @@ export default function TabBar() {
                 }
                 className={`
                   group flex h-7 items-center gap-2 px-3 text-body select-none
-                  rounded-t-lg min-w-0 max-w-[180px]
+                  rounded-lg min-w-0 max-w-[180px]
                   transition-colors
                   ${isDragging ? 'cursor-grabbing' : 'cursor-pointer'}
                   ${drag.dragId && !isDragging ? 'transition-transform duration-150' : ''}
                   ${
                     isActive
-                      ? 'bg-surface text-fg'
-                      : 'text-fg-secondary hover:bg-state-soft hover:text-fg'
+                      ? 'bg-fill text-fg'
+                      : 'text-fg-secondary hover:bg-fill-soft hover:text-fg'
                   }
                 `}
               >

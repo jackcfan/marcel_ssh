@@ -46,7 +46,10 @@ export function AgentPanelHeader({
   );
 
   return (
-    <div className="flex items-center justify-between px-3 py-2 border-b border-edge-subtle">
+    // 与左侧 TabBar 同高（h-8）、同底色（surface），两边顶部条连成一条，
+    // border-b 落在同一水平线上；不要再加 py-*，内部按钮本身 h-7，靠
+    // items-center 垂直居中。
+    <div className="flex h-8 items-center justify-between border-b border-edge-subtle bg-surface px-3">
       <div className="flex items-center gap-2 min-w-0">
         <div className="flex items-center gap-1.5 flex-shrink-0">
           <h2 className="text-read font-semibold text-fg">智能助手</h2>

@@ -17,10 +17,6 @@ export default function HelpModal({ open, onClose }: Props) {
           <span className="text-fg font-medium">Ctrl+C 复制：</span>
           先用鼠标框选要复制的文字，然后再按 Ctrl+C，按照 Windows 逻辑执行复制操作。
         </p>
-        <p>
-          <span className="text-fg font-medium">右键粘贴：</span>
-          在终端区域右键点击，默认执行粘贴操作。
-        </p>
       </div>
     </Modal>
   );

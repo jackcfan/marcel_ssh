@@ -26,8 +26,23 @@ interface ContextMenuProps {
    * 不用估算，展开动画也从下边缘出发（朝上弹出的菜单从上边缘缩放，会像是飘开的）。
    */
   anchor?: 'below' | 'above';
+  /**
+   * 菜单材质：默认 `glass`（`surface-glass` 玻璃）。下方是**持续重绘的画布**
+   * （终端 xterm 的 WebGL canvas，光标闪烁每 500ms 一帧）时必须用 `solid`：
+   * 玻璃层的 backdrop 会随画布重绘反复重采样，Chromium/WebView2 在局部重绘时
+   * 会丢掉该层里子元素（菜单项悬停高亮）的背景——表现为「悬停先高亮、随后
+   * 高亮块消失、菜单还在」。实色底没有 backdrop 采样，不受影响。
+   */
+  material?: 'glass' | 'solid';
   items: ContextMenuItem[];
   onClose: () => void;
+}
+
+/** 玻璃 / 实色两种菜单底：玻璃自带描边与阴影，实色要自己补同一套。 */
+function surfaceClass(material: 'glass' | 'solid'): string {
+  return material === 'solid'
+    ? 'bg-surface-overlay border border-edge-subtle shadow-overlay'
+    : 'surface-glass';
 }
 
 interface ItemRenderOptions {
@@ -52,10 +67,12 @@ function renderItems(items: ContextMenuItem[], options: ItemRenderOptions) {
         onMouseEnter={(event) => options.onHover?.(item, event.currentTarget, idx)}
         // `block` 不能省：<button> 默认 inline-block，菜单是 fixed + 收缩宽度，
         // 各项会被并排算进同一行，菜单宽度成了「各项宽度之和」而不是「最宽一项」。
+        // 菜单行悬停用 `fill`（主文字色 11% 的半透明灰），不用 state-soft：
+        // 后者与卡片/玻璃浮层同色，高亮会融进菜单底（见 globals.css 填充令牌的说明）。
         className={`block w-full text-left px-3 py-1.5 min-h-7 text-body rounded-md transition-colors duration-120 ${
           item.disabled
             ? 'text-fg-disabled cursor-not-allowed'
-            : `hover:bg-state-soft focus-ring ${item.variant === 'danger' ? 'text-red-400' : 'text-fg'}`
+            : `hover:bg-fill focus-ring ${item.variant === 'danger' ? 'text-red-400' : 'text-fg'}`
         }`}
       >
         <span className="flex w-full items-center justify-between gap-4">
@@ -82,10 +99,12 @@ function renderItems(items: ContextMenuItem[], options: ItemRenderOptions) {
 function SubMenu({
   anchor,
   items,
+  material,
   onClose,
 }: {
   anchor: DOMRect;
   items: ContextMenuItem[];
+  material: 'glass' | 'solid';
   onClose: () => void;
 }) {
   const menuRef = useRef<HTMLDivElement>(null);
@@ -113,7 +132,7 @@ function SubMenu({
     <div
       ref={menuRef}
       role="menu"
-      className="context-menu-enter fixed z-50 surface-glass rounded-xl overflow-hidden min-w-32 p-1"
+      className={`context-menu-enter fixed z-50 ${surfaceClass(material)} rounded-xl overflow-hidden min-w-32 p-1`}
       style={{ top: anchor.top, left: anchor.right + 2 }}
       onClick={(e) => e.stopPropagation()}
       onContextMenu={(e) => e.stopPropagation()}
@@ -129,7 +148,14 @@ function SubMenu({
   );
 }
 
-export default function ContextMenu({ x, y, anchor = 'below', items, onClose }: ContextMenuProps) {
+export default function ContextMenu({
+  x,
+  y,
+  anchor = 'below',
+  material = 'glass',
+  items,
+  onClose,
+}: ContextMenuProps) {
   const menuRef = useRef<HTMLDivElement>(null);
   const [openSubmenu, setOpenSubmenu] = useState<{ index: number; rect: DOMRect } | null>(null);
   const menuBounds = { maxHeight: window.innerHeight - MENU_EDGE_GAP * 2, overflowY: 'auto' as const };
@@ -188,7 +214,7 @@ export default function ContextMenu({ x, y, anchor = 'below', items, onClose }: 
           // overflow-hidden 且容器不留上下内边距：悬停高亮是铺满整行的方块，留着内边距它既碰不到
           // 菜单边缘（上下各空一截），方角又会戳出圆角轮廓；改成由菜单自己裁切，高亮就铺到边、
           // 角被圆角裁掉。首项/末项用自己的 pt/pb 补回这段间距（见下），文字位置不变。
-          className="context-menu-enter fixed z-50 surface-glass rounded-xl overflow-hidden min-w-32 p-1"
+          className={`context-menu-enter fixed z-50 ${surfaceClass(material)} rounded-xl overflow-hidden min-w-32 p-1`}
           // 菜单比窗口还高时（窗口很矮）封顶并允许内部滚动，末项至少够得着
           style={
             anchor === 'above'
@@ -209,6 +235,7 @@ export default function ContextMenu({ x, y, anchor = 'below', items, onClose }: 
         <SubMenu
           anchor={openSubmenu.rect}
           items={submenuItems}
+          material={material}
           onClose={closeAll}
         />
       )}
