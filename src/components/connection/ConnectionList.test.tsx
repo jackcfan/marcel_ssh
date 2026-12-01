@@ -411,6 +411,29 @@ describe('标签搜索与悬停提示', () => {
     expect(document.body.textContent).toContain('数据库');
   });
 
+  it('空格分割的多个关键字需同时命中', () => {
+    mocks.connections = [
+      { ...PW_CONN, id: 'a', name: 'nginx-web', host: '10.0.0.1', tags: ['生产'] },
+      { ...PW_CONN, id: 'b', name: 'redis-cache', host: '10.0.0.2', tags: ['生产'] },
+    ];
+
+    render();
+    act(() => typeSearch('nginx 生产'));
+
+    expect(document.body.textContent).toContain('nginx-web');
+    // redis 也带「生产」标签，但不含 nginx，应被过滤
+    expect(document.body.textContent).not.toContain('redis-cache');
+  });
+
+  it('关键字可分别命中名称与标签', () => {
+    mocks.connections = [{ ...PW_CONN, name: 'nginx-web', host: '10.0.0.1', tags: ['生产'] }];
+
+    render();
+    act(() => typeSearch('  nginx   生产  '));
+
+    expect(document.body.textContent).toContain('nginx-web');
+  });
+
   it('有标签的连接悬停提示含「标签」', () => {
     mocks.connections = [{ ...PW_CONN, tags: ['生产', '堡垒机'] }];
 
