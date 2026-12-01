@@ -13,6 +13,13 @@ use crate::utf8_carry::Utf8Carry;
 pub(crate) enum SessionCommand {
     Input(Vec<u8>),
     Resize { cols: u32, rows: u32 },
+    /// 保活：用当前 PTY 尺寸再发一次 window-change。
+    ///
+    /// koko 类堡垒机的空闲计时只认终端 bridge 上的事件（目标输出 / 用户输入 /
+    /// 窗口变化），独立 exec 通道与协议层 keepalive 都不算。同尺寸的 window-change
+    /// 不写任何字节到 shell，目标 PTY 尺寸也不变（Linux `TIOCSWINSZ` 只在尺寸
+    /// 真的变化时才发 SIGWINCH），因此对用户正在输入的内容零影响。
+    KeepAlive,
     Disconnect,
 }
 
@@ -139,6 +146,9 @@ pub(crate) async fn drive_session<H: client::Handler>(
     // （两路本就转发到同一事件流，共用缓冲天然保序）。
     let mut pending = String::new();
     let mut batch_deadline: Option<tokio::time::Instant> = None;
+    // 当前 PTY 尺寸：初值与 `connect_inner` 的 request_pty 一致，用户 resize 时更新。
+    // 保活要沿用这个尺寸——发不同尺寸会真的改动用户窗口。
+    let mut pty_size = (80u32, 24u32);
     let reason = loop {
         tokio::select! {
             // Incoming data from the SSH server
@@ -180,8 +190,16 @@ pub(crate) async fn drive_session<H: client::Handler>(
                         }
                     }
                     Some(SessionCommand::Resize { cols, rows }) => {
+                        pty_size = (cols, rows);
                         if let Err(e) = channel.window_change(cols, rows, 0, 0).await {
                             log::warn!("调整窗口大小失败: {:?}", e);
+                        }
+                    }
+                    Some(SessionCommand::KeepAlive) => {
+                        // 只发窗口变化，不写数据：重置堡垒机空闲计时，不碰 shell 输入。
+                        let (cols, rows) = pty_size;
+                        if let Err(e) = channel.window_change(cols, rows, 0, 0).await {
+                            log::debug!("保活窗口调整失败: {:?}", e);
                         }
                     }
                     Some(SessionCommand::Disconnect) => {
@@ -444,6 +462,79 @@ mod tests {
         assert_eq!(events.lock().len(), 2, "窗口内的后续包不得各自成事件");
         flush_pending(&app.handle(), ev, &mut pending);
         assert_eq!(events.lock()[2], "tail", "尾货由 flush_pending 整条交出");
+    }
+
+    /// 保活必须走交互式 PTY 通道：把「当前尺寸」的 window-change 再发一次，
+    /// 期间不能向 shell 写任何字节（否则会污染正在输入的命令 / 编辑器）。
+    #[test]
+    fn keep_alive_resends_current_pty_size_without_writing_input() {
+        let app = tauri::Builder::default()
+            .any_thread()
+            .build(tauri::test::mock_context(tauri::test::noop_assets()))
+            .expect("windowless Tauri host");
+        let runtime = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .enable_all()
+            .build()
+            .unwrap();
+        runtime.block_on(async {
+            let (client, channel, mut peer) = test_channels().await;
+            let (cmd_tx, cmd_rx) = mpsc::unbounded_channel();
+            let driver = tokio::spawn(drive_session(
+                "keepalive-test".to_string(),
+                channel,
+                Arc::new(tokio::sync::Mutex::new(client)),
+                cmd_rx,
+                app.handle().clone(),
+            ));
+
+            // 用户先把窗口调成 123x45：驱动要记住它。
+            cmd_tx
+                .send(SessionCommand::Resize {
+                    cols: 123,
+                    rows: 45,
+                })
+                .unwrap();
+            match peer.wait().await.unwrap() {
+                russh::ChannelMsg::WindowChange {
+                    col_width,
+                    row_height,
+                    ..
+                } => {
+                    assert_eq!((col_width, row_height), (123, 45));
+                }
+                other => panic!("resize 应发送 WindowChange，实际 {other:?}"),
+            }
+
+            // 保活：同一尺寸再发一次 window-change——重置 koko 空闲计时，
+            // 但目标 PTY 尺寸没变，屏幕上不产生任何改动。
+            cmd_tx.send(SessionCommand::KeepAlive).unwrap();
+            match peer.wait().await.unwrap() {
+                russh::ChannelMsg::WindowChange {
+                    col_width,
+                    row_height,
+                    ..
+                } => {
+                    assert_eq!(
+                        (col_width, row_height),
+                        (123, 45),
+                        "保活必须沿用当前 PTY 尺寸，不能改动窗口"
+                    );
+                }
+                other => panic!("保活应发送 WindowChange，实际 {other:?}"),
+            }
+
+            // 保活不得向 shell 写任何数据字节。
+            let leaked =
+                tokio::time::timeout(std::time::Duration::from_millis(50), peer.wait()).await;
+            assert!(
+                leaked.is_err(),
+                "保活期间不应有任何输入数据，实际收到 {leaked:?}"
+            );
+
+            cmd_tx.send(SessionCommand::Disconnect).unwrap();
+            driver.await.unwrap();
+        });
     }
 
     /// 断开发生在批缓冲非空时：缓冲尾货必须先于断开原因事件发出，不丢字。

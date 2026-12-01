@@ -1217,14 +1217,29 @@ fn keep_alive_should_stop(current_generation: Option<u64>, generation: u64) -> b
     current_generation != Some(generation)
 }
 
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum KeepAliveTransport {
+    /// 交互式会话：向交互式 PTY 通道发同尺寸 window-change。koko 类堡垒机的空闲
+    /// 计时只认终端 bridge 上的事件；独立 exec 通道与协议层 keepalive 都不算。
+    WindowChange,
+    /// 无头会话（没有 PTY 通道）：退回独立 exec 通道。
     Exec,
+    /// exec 不可用时的协议层回退（仅无头会话里出现）。
     ProtocolFallback,
+}
+
+/// 交互式会话走 window-change；无头会话没有终端可敲，只能退回 exec。
+fn keep_alive_transport(headless: bool) -> KeepAliveTransport {
+    if headless {
+        KeepAliveTransport::Exec
+    } else {
+        KeepAliveTransport::WindowChange
+    }
 }
 
 fn keep_alive_tick_message(session_id: &str, transport: KeepAliveTransport) -> String {
     let method = match transport {
+        KeepAliveTransport::WindowChange => "window-change",
         KeepAliveTransport::Exec => "exec",
         KeepAliveTransport::ProtocolFallback => "protocol",
     };
@@ -1255,15 +1270,41 @@ fn spawn_keep_alive(
         ticker.tick().await;
         loop {
             ticker.tick().await;
-            let current = {
+            let snapshot = {
                 let guard = connections.read().await;
-                guard.get(&session_id).map(|conn| conn.generation)
+                guard
+                    .get(&session_id)
+                    .map(|conn| (conn.generation, conn.headless, conn.cmd_tx.clone()))
             };
-            if keep_alive_should_stop(current, generation) {
+            let Some((current_generation, headless, cmd_tx)) = snapshot else {
+                log::info!("自动保活停止：会话 {}（会话已断开或已换代）", session_id);
+                break;
+            };
+            if keep_alive_should_stop(Some(current_generation), generation) {
                 log::info!("自动保活停止：会话 {}（会话已断开或已换代）", session_id);
                 break;
             }
 
+            if keep_alive_transport(headless) == KeepAliveTransport::WindowChange {
+                // 交互式会话：让 driver 在交互式 PTY 通道上重发当前尺寸的
+                // window-change。不写数据、不改尺寸，对用户输入零影响。
+                match cmd_tx.send(SessionCommand::KeepAlive) {
+                    Ok(()) => log::debug!(
+                        "{}",
+                        keep_alive_tick_message(&session_id, KeepAliveTransport::WindowChange)
+                    ),
+                    Err(_) => {
+                        log::warn!(
+                            "自动保活失败，停止心跳：会话 {}（命令通道已关闭）",
+                            session_id
+                        );
+                        break;
+                    }
+                }
+                continue;
+            }
+
+            // 无头会话没有 PTY 通道，只能退回独立 exec 通道。
             let sent = {
                 let guard = handle.lock().await;
                 match guard.channel_open_session().await {
@@ -1414,7 +1455,9 @@ mod rsa_hash_tests {
 
 #[cfg(test)]
 mod keep_alive_tests {
-    use super::{keep_alive_should_stop, keep_alive_tick_message, KeepAliveTransport};
+    use super::{
+        keep_alive_should_stop, keep_alive_tick_message, keep_alive_transport, KeepAliveTransport,
+    };
 
     #[test]
     fn keep_alive_stops_on_disconnect_or_new_generation() {
@@ -1426,6 +1469,10 @@ mod keep_alive_tests {
     #[test]
     fn keep_alive_tick_message_names_the_transport() {
         assert_eq!(
+            keep_alive_tick_message("sess-1", KeepAliveTransport::WindowChange),
+            "自动保活成功：会话 sess-1，方式=window-change"
+        );
+        assert_eq!(
             keep_alive_tick_message("sess-1", KeepAliveTransport::Exec),
             "自动保活成功：会话 sess-1，方式=exec"
         );
@@ -1433,6 +1480,17 @@ mod keep_alive_tests {
             keep_alive_tick_message("sess-1", KeepAliveTransport::ProtocolFallback),
             "自动保活成功：会话 sess-1，方式=protocol"
         );
+    }
+
+    /// 交互式会话有空闲计时的是堡垒机自己的终端 bridge：只有窗口变化等终端事件
+    /// 能重置它，独立 exec 通道不算。无 PTY 的无头会话只能退回 exec。
+    #[test]
+    fn keep_alive_transport_prefers_window_change_for_interactive_session() {
+        assert_eq!(
+            keep_alive_transport(false),
+            KeepAliveTransport::WindowChange
+        );
+        assert_eq!(keep_alive_transport(true), KeepAliveTransport::Exec);
     }
 }
 
