@@ -60,8 +60,9 @@ pub struct SshConnection {
     /// 元数据 SFTP 会话的共享槽位（`list_dir` / `mkdir` / `rename` 等短操作复用，
     /// 省掉每次现开通道的三个往返）。随连接一起生灭，见 `sftp_shared`。
     pub(crate) sftp_meta: super::sftp_shared::SharedSlot<russh_sftp::client::SftpSession>,
-    /// `@` 路径补全的常驻列目录 shell（首次补全时才起），随连接一起生灭，见 `path_shell`。
-    pub(crate) path_shell: super::sftp_shared::SharedSlot<super::path_shell::PathListShell>,
+    /// 文件功能的常驻管理 shell（列目录 / stat / mkdir / rename / rm / home），
+    /// 首次文件操作时才起，随连接一起生灭，见 `shell_fs`。
+    pub(crate) shell_fs: super::sftp_shared::SharedSlot<super::shell_fs::ShellFs>,
 }
 
 /// 把一块终端输出发给前端；空块（解码器把半截字符暂存时）不发事件。

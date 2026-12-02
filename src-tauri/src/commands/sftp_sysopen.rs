@@ -17,19 +17,17 @@
 
 // notify 的 watch 方法来自 Watcher trait，需在作用域内才能调用 watcher.watch(...)。
 use notify::Watcher;
-use russh_sftp::protocol::OpenFlags;
 use serde::Serialize;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime};
 use tauri::{AppHandle, Manager};
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
 use crate::data::DataSourceId;
 use crate::emit_event;
 use crate::error::AppError;
+use crate::ssh::shell_fs;
+use crate::ssh::shell_transfer::{self, UploadSize};
 use crate::util::validate_sftp_remote_path;
-
-use super::{commit_remote_temp_file, remote_sidecar_path};
 
 const SYSOPEN_MAX_BYTES: u64 = 512 * 1024 * 1024;
 /// 单个 SSH 会话同时「用系统方式打开」的文件数上限。超过则拒绝，
@@ -39,8 +37,6 @@ const SYSOPEN_MAX_CONCURRENT_PER_SESSION: usize = 8;
 const SYSOPEN_SYNC_MAX_RETRIES: u32 = 5;
 /// notify 事件去抖时长：本地文件变化后等此时长再回传，避免编辑器半截写造成脏读。
 const SYSOPEN_SYNC_DEBOUNCE: Duration = Duration::from_millis(800);
-/// 流式下载/上传 buffer 大小。
-const SYSOPEN_BUFFER_BYTES: usize = 131_072;
 /// Keep below common 255-byte component limits and leave room for editor temp suffixes.
 const SYSOPEN_LOCAL_FILENAME_MAX_BYTES: usize = 240;
 
@@ -53,6 +49,15 @@ fn truncate_utf8(value: &str, max_bytes: usize) -> &str {
         end -= 1;
     }
     &value[..end]
+}
+
+/// 取 `AppError` 的内部文案：sysopen 状态事件直接展示给用户，`thiserror` 的
+/// Display 会带 `SSH error: ` 之类前缀，拼进「下载失败」提示里是噪声。
+fn error_text(error: AppError) -> String {
+    match error {
+        AppError::Ssh(message) => message,
+        other => other.to_string(),
+    }
 }
 
 /// 清洗用于本地文件名的组件（sysopen 本地副本与图片预览共用）：
@@ -235,34 +240,15 @@ async fn sysopen_sync_back(
         SysopenPhase::Syncing { written: 0, total },
     );
 
-    let sftp = state.ssh_manager.open_sftp(session_id).await?;
-    let temp_remote = remote_sidecar_path(remote_path, "sysopen-sync")?;
-    let mut remote = sftp
-        .open_with_flags(
-            &temp_remote,
-            OpenFlags::CREATE | OpenFlags::TRUNCATE | OpenFlags::WRITE,
-        )
-        .await
-        .map_err(|e| AppError::Ssh(format!("打开远程临时文件失败: {}", e)))?;
     let mut local = tokio::fs::File::open(local_path)
         .await
         .map_err(|e| AppError::Ssh(format!("打开本地文件失败: {}", e)))?;
 
-    let mut buf = vec![0u8; SYSOPEN_BUFFER_BYTES];
-    let mut written: u64 = 0;
-    loop {
-        let n = local
-            .read(&mut buf)
-            .await
-            .map_err(|e| AppError::Ssh(format!("读取本地文件失败: {}", e)))?;
-        if n == 0 {
-            break;
-        }
-        remote
-            .write_all(&buf[..n])
-            .await
-            .map_err(|e| AppError::Ssh(format!("写入远程文件失败: {}", e)))?;
-        written += n as u64;
+    // 回传走 shell 传输引擎：远端 wrapper 用 sidecar + 原子 mv 提交并覆盖原文件，
+    // 写穿符号链接、还原权限位的语义与 `shell_transfer` 的上传提交一致。
+    // 这里没有用户取消入口，给一个永不触发的取消源；进度仍走 sysopen 专属事件。
+    let (_cancel_tx, mut cancel_rx) = tokio::sync::watch::channel(false);
+    let mut on_progress = |written: u64| {
         emit_sysopen_state(
             app,
             task_id,
@@ -270,26 +256,20 @@ async fn sysopen_sync_back(
             upload_id,
             SysopenPhase::Syncing { written, total },
         );
-    }
-    remote
-        .flush()
-        .await
-        .map_err(|e| AppError::Ssh(format!("刷新远程文件失败: {}", e)))?;
-    drop(remote);
-    drop(local);
+    };
 
-    if written != total {
-        // 完整性校验失败：清理远程临时文件
-        if let Ok(s) = state.ssh_manager.open_sftp(session_id).await {
-            let _ = s.remove_file(&temp_remote).await;
-        }
-        return Err(AppError::Ssh(format!(
-            "回传不完整：预期 {} 字节，实际 {} 字节",
-            total, written
-        )));
-    }
+    shell_transfer::upload(
+        &state.ssh_manager,
+        session_id,
+        remote_path,
+        &mut local,
+        UploadSize::Known(total),
+        true,
+        &mut cancel_rx,
+        &mut on_progress,
+    )
+    .await?;
 
-    commit_remote_temp_file(&sftp, &temp_remote, remote_path, true).await?;
     Ok((mtime, total))
 }
 
@@ -412,56 +392,6 @@ async fn run_sysopen_task(
     mut cancel_rx: tokio::sync::watch::Receiver<bool>,
 ) {
     // ── 阶段 1：流式下载（cancel 可中断） ──
-    let sftp = match state.ssh_manager.open_sftp(&session_id).await {
-        Ok(s) => s,
-        Err(e) => {
-            emit_sysopen_state(
-                &app,
-                &task_id,
-                &download_id,
-                &upload_id,
-                SysopenPhase::Failed {
-                    message: format!("打开 SFTP 通道失败: {}", e),
-                },
-            );
-            sysopen_teardown(
-                &state,
-                &task_id,
-                &session_id,
-                &remote_path,
-                &local_path,
-                None,
-                false,
-            )
-            .await;
-            return;
-        }
-    };
-    let mut remote = match sftp.open_with_flags(&remote_path, OpenFlags::READ).await {
-        Ok(f) => f,
-        Err(e) => {
-            emit_sysopen_state(
-                &app,
-                &task_id,
-                &download_id,
-                &upload_id,
-                SysopenPhase::Failed {
-                    message: format!("打开远程文件失败: {}", e),
-                },
-            );
-            sysopen_teardown(
-                &state,
-                &task_id,
-                &session_id,
-                &remote_path,
-                &local_path,
-                None,
-                false,
-            )
-            .await;
-            return;
-        }
-    };
     let temp_part = format!("{}.part", local_path.to_string_lossy());
     let mut local = match tokio::fs::File::create(&temp_part).await {
         Ok(f) => f,
@@ -489,95 +419,41 @@ async fn run_sysopen_task(
         }
     };
 
-    let mut buf = vec![0u8; SYSOPEN_BUFFER_BYTES];
-    let mut written: u64 = 0;
-    let mut cancelled = false;
-    loop {
-        tokio::select! {
-            biased;
-            _ = cancel_rx.changed() => {
-                cancelled = true;
-                break;
-            }
-            read_res = remote.read(&mut buf) => {
-                match read_res {
-                    Ok(0) => break,
-                    Ok(n) => {
-                        if let Err(e) = local.write_all(&buf[..n]).await {
-                            emit_sysopen_state(&app, &task_id, &download_id, &upload_id,
-                                SysopenPhase::Failed { message: format!("写入本地临时文件失败: {}", e) });
-                            let _ = tokio::fs::remove_file(&temp_part).await;
-                            sysopen_teardown(&state, &task_id, &session_id, &remote_path, &local_path, None, false).await;
-                            return;
-                        }
-                        written += n as u64;
-                        // 增长检测：实际写入一旦超过下载开始时的大小，说明源文件
-                        // 正在被程序写入/追加，立即停止（否则会一路追着增长的
-                        // EOF 下不完）。检查放在进度事件之前，避免 UI 超 100%。
-                        if written > total {
-                            let _ = tokio::fs::remove_file(&temp_part).await;
-                            emit_sysopen_state(&app, &task_id, &download_id, &upload_id,
-                                SysopenPhase::Failed {
-                                    message: format!(
-                                        "下载后大小与预期不一致：预期 {} 字节，实际 {} 字节，可能有程序正在更改此文件",
-                                        total, written
-                                    ),
-                                });
-                            sysopen_teardown(&state, &task_id, &session_id, &remote_path, &local_path, None, false).await;
-                            return;
-                        }
-                        emit_sysopen_state(&app, &task_id, &download_id, &upload_id,
-                            SysopenPhase::Downloading { written, total });
-                    }
-                    Err(e) => {
-                        emit_sysopen_state(&app, &task_id, &download_id, &upload_id,
-                            SysopenPhase::Failed { message: format!("读取远程文件失败: {}", e) });
-                        let _ = tokio::fs::remove_file(&temp_part).await;
-                        sysopen_teardown(&state, &task_id, &session_id, &remote_path, &local_path, None, false).await;
-                        return;
-                    }
-                }
-            }
-        }
-    }
-    let _ = local.flush().await;
+    // 正文走 shell 传输引擎（独占 exec 通道 + `cat`）；进度事件保持 sysopen
+    // 专属协议，前端据此更新「下载」卡片的阶段与字节数。
+    let mut on_progress = |written: u64| {
+        emit_sysopen_state(
+            &app,
+            &task_id,
+            &download_id,
+            &upload_id,
+            SysopenPhase::Downloading { written, total },
+        );
+    };
+    let result = shell_transfer::download(
+        &state.ssh_manager,
+        &session_id,
+        &remote_path,
+        total,
+        &mut local,
+        &mut cancel_rx,
+        &mut on_progress,
+    )
+    .await;
     drop(local);
-    drop(remote);
 
-    if cancelled {
+    if let Err(e) = result {
         let _ = tokio::fs::remove_file(&temp_part).await;
-        emit_sysopen_state(
-            &app,
-            &task_id,
-            &download_id,
-            &upload_id,
-            SysopenPhase::Cancelled,
-        );
-        sysopen_teardown(
-            &state,
-            &task_id,
-            &session_id,
-            &remote_path,
-            &local_path,
-            None,
-            false,
-        )
-        .await;
-        return;
-    }
-    // 下载完整性收尾校验：写入少于下载开始时的大小才是中途真的断了
-    // （增长场景已在循环内拦截并报错，不会走到这里）。
-    if written < total {
-        let _ = tokio::fs::remove_file(&temp_part).await;
-        emit_sysopen_state(
-            &app,
-            &task_id,
-            &download_id,
-            &upload_id,
+        // 传输引擎在取消时返回错误；用取消信号区分「用户取消」与真实失败，
+        // 避免取消被前端显示成红色错误。
+        let phase = if *cancel_rx.borrow() {
+            SysopenPhase::Cancelled
+        } else {
             SysopenPhase::Failed {
-                message: format!("下载不完整：预期 {} 字节，实际 {} 字节", total, written),
-            },
-        );
+                message: error_text(e),
+            }
+        };
+        emit_sysopen_state(&app, &task_id, &download_id, &upload_id, phase);
         sysopen_teardown(
             &state,
             &task_id,
@@ -848,15 +724,14 @@ pub(super) async fn open_with_system(
         });
     }
 
-    let sftp = state.ssh_manager.open_sftp(&session_id).await?;
-    let metadata = sftp
-        .metadata(&remote_path)
+    // 元数据走常驻文件管理 shell，不再开共享 SFTP 会话。
+    let stat = shell_fs::stat(&state.ssh_manager, &session_id, &remote_path)
         .await
-        .map_err(|e| AppError::Ssh(format!("读取文件信息失败: {}", e)))?;
-    if !metadata.is_regular() {
+        .map_err(|error| error.into_app("读取文件信息", &remote_path))?;
+    if !stat.is_file {
         return Err(AppError::Ssh("只能打开普通文件".into()));
     }
-    let total = metadata.len();
+    let total = stat.size;
     if total > SYSOPEN_MAX_BYTES {
         return Err(AppError::Ssh(format!(
             "文件过大 ({} MB)，系统打开限制为 {} MB，请使用下载功能",
@@ -891,7 +766,7 @@ pub(super) async fn open_with_system(
     let local_path = task_temp_root.join(local_filename);
 
     // 注册 = 「查重 + 并发上限 + 落表」在同一个写锁临界区内一次做完。
-    // 上面那条快路径到这里的中间隔着两次 SFTP 往返（metadata、建临时目录），
+    // 上面那条快路径到这里的中间隔着一次远端 metadata 往返与本地建目录，
     // 若仍是 check-then-insert，两个并发请求会双双通过检查、各起一个监视任务，
     // 之后互相覆盖回写；旧任务的收尾还会把新任务的状态表项摘掉。
     enum Registration {

@@ -29,7 +29,7 @@
 //!
 //! dispatcher 里**机器相关**的几问，本机侧由工具自己回答（`AgentTool` 的
 //! `target_exists` / `preview_write`，契约见 `tools/mod.rs`），不再让 dispatcher
-//! 拿本机路径去问 SFTP：
+//! 拿本机路径去问远端 shell：
 //! - 存在性（`PathWrite::Overwrite` 的写前检查）→ [`local_target_exists`]
 //!   （本机 stat，与远端 `remote_file_exists` 同口径），dispatcher 拿到答案就不调
 //!   `remote_file_exists`；
@@ -72,7 +72,7 @@ use crate::error::AppError;
 
 /// [`AgentTool::target_exists`] 的本体（本机版）：目标现在存在吗？
 ///
-/// 与远端 `remote_file_exists`（SFTP stat）同口径：**跟随符号链接**，任何错误都按
+/// 与远端 `remote_file_exists`（shell stat）同口径：**跟随符号链接**，任何错误都按
 /// 「不存在」处理（新建放行；权限 / 断链 / 非法路径的失败由写自己报，不在这里双重
 /// 误拦新建）。它只服务 `PathWrite::Overwrite` 的「覆盖已存在文件前必须已读」那一步，
 /// **不做**路径安全判定 —— 那是 [`local_fs::write`] 的事。
@@ -85,7 +85,7 @@ async fn local_target_exists(path: &str) -> bool {
 
 /// [`AgentTool::preview_write`] 的本体（`local_edit_file` 版）：审批前的预演。
 ///
-/// 与 `file_ops::preview_edit_for_approval` 逐句同构，只把数据源从 SFTP 换成
+/// 与 `file_ops::preview_edit_for_approval` 逐句同构，只把数据源从远端换成
 /// [`local_fs::read`]（BOM 被 read 剥掉，与 `execute` 的读法一致）；产出的 metadata
 /// 与远端 `edit_file` 同形（同一个 [`build_edit_display_metadata`]），失败文案与
 /// `LocalEditFileTool::execute` 逐字一致 —— 预演失败就是这次编辑注定失败。
@@ -136,7 +136,7 @@ async fn preview_local_edit(
 
 /// [`AgentTool::preview_write`] 的本体（`local_write_file` 版）：审批前的预演。
 ///
-/// 与远端 `preview_write_for_approval` 逐句同构，只把数据源从 SFTP 换成
+/// 与远端 `preview_write_for_approval` 逐句同构，只把数据源从远端换成
 /// [`local_fs`]；产出与远端 `write_file` 同形（同一个
 /// [`build_write_display_metadata`]），失败文案与 `execute` 一致。
 ///
@@ -842,7 +842,7 @@ mod tests {
         assert!(!local_target_exists(td.path().join("nope.txt").to_str().unwrap()).await);
         assert!(!local_target_exists("").await, "空路径按不存在处理");
         assert!(!local_target_exists("   ").await);
-        // 目录也算「存在」（与远端 SFTP stat 同口径）：这里只回答存在性，
+        // 目录也算「存在」（与远端 shell stat 同口径）：这里只回答存在性，
         // 「往目录上写」的失败由 write 自己报。
         assert!(local_target_exists(td.path().to_str().unwrap()).await);
     }

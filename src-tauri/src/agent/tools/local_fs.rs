@@ -19,8 +19,8 @@
 //!    `config::persist::atomic_write` 与 `commands::sftp::stream_download_single_file`）。
 //!    覆盖已存在文件还要**还原原权限位**：tmp 是新建文件（umask 默认权限），
 //!    rename 之后目标会继承它——0600 的密钥/凭据文件被悄悄放宽成 0644 是安全
-//!    回归。远端同类路径也专门保了这件事（`commands::sftp::commit_remote_temp_file`
-//!    → `restore_remote_permissions`）。
+//!    回归。远端同类路径也专门保了这件事（`shell_transfer` 的 `commit.sh` 先提交
+//!    再 `chmod` 回原权限位）。
 //! 3. 读只接受**普通文件**（`is_file`）：目录、设备、FIFO、套接字一律拒绝。
 //!    设备/FIFO 的 `len()` 恒为 0，只挡 `is_dir` 会让 `/dev/zero` 或用户目录里的
 //!    FIFO 一路走到 `read_to_end`：前者无界增长打穿内存，后者在 open 上永久阻塞。
@@ -464,8 +464,8 @@ async fn atomic_write_bytes(caller_path: &str, path: &Path, bytes: &[u8]) -> Res
     }
 
     if let Some(perms) = preserve_perms {
-        // 还原在 rename **之后**（形状与远端 `commit_remote_temp_file` →
-        // `restore_remote_permissions` 对齐：先提交再 setstat）。失败只告警：
+        // 还原在 rename **之后**（形状与远端 `shell_transfer` 的 `commit.sh` 对齐：
+        // 先提交再 chmod 回原 mode）。失败只告警：
         // 内容已经写成功了，把一次成功保存报成失败会诱发调用方重试；而且这个
         // inode 是我们刚创建的、归自己所有，chmod 正常不会失败。
         if let Err(e) = tokio::fs::set_permissions(path, perms).await {
@@ -565,7 +565,7 @@ async fn list_with_policy(path: &str, policy: &LocalPathPolicy) -> Result<Vec<Ra
     Ok(entries)
 }
 
-/// POSIX mode（含文件类型位，`format_permissions` 只取低 9 位，与 SFTP 后端同口径）。
+/// POSIX mode（含文件类型位，`format_permissions` 只取低 9 位，与远端 shell 后端同口径）。
 #[cfg(unix)]
 fn mode_of(meta: &std::fs::Metadata) -> u32 {
     use std::os::unix::fs::MetadataExt;

@@ -1,7 +1,8 @@
 //! 远端「复制 / 剪切 + 粘贴」：文件管理器内同一台服务器上的条目搬运。
 //!
 //! - 复制走远端 `cp -a`（数据不经本机，属性/符号链接原样保留）；
-//! - 剪切优先用 SFTP `rename`（同分区原子、瞬时），跨分区失败再退到 `mv`；
+//! - 剪切优先走常驻文件管理 shell 的 `rename`（同分区原子、瞬时），跨分区失败
+//!   再退到 `mv`；
 //! - 目标目录已有同名条目时**绝不覆盖**，自动改名为「name (1)」「name (2)」…，
 //!   并把最终名字回传给前端做提示。
 
@@ -12,6 +13,7 @@ use tauri::AppHandle;
 
 use crate::command_exec::CommandSource;
 use crate::error::AppError;
+use crate::ssh::shell_fs::{self, FsErrorKind, ShellFsError};
 use crate::util::{shell_escape, validate_sftp_remote_path};
 use crate::AppState;
 
@@ -76,6 +78,35 @@ pub(crate) fn build_move_cmd(src: &str, dst: &str) -> String {
     )
 }
 
+/// 剪切时 `shell_fs::rename` 的结果 → 下一步动作。
+#[derive(Debug)]
+pub(crate) enum PasteNext {
+    /// 改名成功，粘贴已完成。
+    Done,
+    /// `rename` 做不到（跨文件系统），退到远端 `mv`。
+    FallbackMove,
+    /// 不能继续，直接返回这个错误。
+    Fail(AppError),
+}
+
+/// 把 `rename` 的结果翻译成下一步。
+///
+/// 抽成纯函数是因为「哪类失败还能退到 `mv`」是迁移中最容易出错的一条判定：
+/// - [`FsErrorKind::CrossDevice`]：同机跨分区，`rename` 做不到，`mv` 会退化成
+///   copy+unlink，语义正确，可以继续；
+/// - [`ShellFsError::OutcomeUnknown`]：请求已写出但通道失效 / 超时，远端可能
+///   已经移动成功；再跑一次 `mv` 会在源已消失时误报，甚至碰巧把别的东西移走，
+///   所以必须直接报错，让用户刷新确认；
+/// - 其余 `Rejected` / `Unavailable`：远端已明确拒绝或文件功能整体不可用，
+///   退到 `mv` 也只会得到同样的失败，直接报错。
+fn after_rename(result: Result<(), ShellFsError>) -> PasteNext {
+    match result {
+        Ok(()) => PasteNext::Done,
+        Err(ShellFsError::Rejected(FsErrorKind::CrossDevice)) => PasteNext::FallbackMove,
+        Err(error) => PasteNext::Fail(error.into_app("移动", "")),
+    }
+}
+
 /// 粘贴一个条目，返回它在目标目录里的最终名字。
 pub(crate) async fn paste_entry(
     app: &AppHandle,
@@ -105,36 +136,23 @@ pub(crate) async fn paste_entry(
         return Ok(name);
     }
 
-    let existing: HashSet<String> = state
-        .ssh_manager
-        .with_shared_sftp(session_id, |sftp| {
-            let dir = dest_dir.clone();
-            async move {
-                let mut rd = sftp.read_dir(&dir).await?;
-                let mut names = HashSet::new();
-                while let Some(entry) = rd.next() {
-                    names.insert(entry.file_name());
-                }
-                Ok(names)
-            }
-        })
-        .await?
-        .map_err(|e| AppError::Ssh(format!("读取目标目录失败: {e}")))?;
+    let existing: HashSet<String> = shell_fs::list(&state.ssh_manager, session_id, &dest_dir)
+        .await
+        .map_err(|error| error.into_app("读取目标目录", &dest_dir))?
+        .into_iter()
+        .map(|entry| entry.name)
+        .collect();
     let final_name = unique_name(&existing, &name);
     let dst = join(&dest_dir, &final_name);
 
     if cut {
-        let renamed = state
-            .ssh_manager
-            .with_shared_sftp(session_id, |sftp| {
-                let (a, b) = (src.clone(), dst.clone());
-                async move { sftp.rename(a, b).await }
-            })
-            .await?;
-        if renamed.is_ok() {
-            return Ok(final_name);
+        let renamed = shell_fs::rename(&state.ssh_manager, session_id, &src, &dst).await;
+        match after_rename(renamed) {
+            PasteNext::Done => return Ok(final_name),
+            // 跨分区等 rename 做不到的场景，退到远端 mv。
+            PasteNext::FallbackMove => {}
+            PasteNext::Fail(error) => return Err(error),
         }
-        // 跨分区等 rename 做不到的场景，退到远端 mv。
     }
 
     let cmd = if cut {
@@ -216,5 +234,44 @@ mod tests {
         assert_eq!(parent_of("/a/b"), "/a");
         assert_eq!(parent_of("/a"), "/");
         assert_eq!(split_name("/a/b/"), "b");
+    }
+
+    #[test]
+    fn after_rename_success_is_done() {
+        assert!(matches!(after_rename(Ok(())), PasteNext::Done));
+    }
+
+    #[test]
+    fn after_rename_cross_device_falls_back_to_move() {
+        // 同机跨分区：rename 做不到，远端 mv 退化成 copy+unlink，语义正确。
+        assert!(matches!(
+            after_rename(Err(ShellFsError::Rejected(FsErrorKind::CrossDevice))),
+            PasteNext::FallbackMove
+        ));
+    }
+
+    #[test]
+    fn after_rename_outcome_unknown_fails_without_second_move() {
+        // 请求已写出但通道失效 / 超时：远端可能已经移动成功，再跑 mv 会误报甚至
+        // 破坏目标，必须直接报错让用户刷新确认。
+        match after_rename(Err(ShellFsError::OutcomeUnknown("连接中断".into()))) {
+            PasteNext::Fail(error) => {
+                let message = error.to_string();
+                assert!(message.contains("结果未知"), "{message}");
+            }
+            other => panic!("结果未知不能退到 mv：{other:?}"),
+        }
+    }
+
+    #[test]
+    fn after_rename_other_rejections_fail() {
+        assert!(matches!(
+            after_rename(Err(ShellFsError::Rejected(FsErrorKind::Denied))),
+            PasteNext::Fail(_)
+        ));
+        assert!(matches!(
+            after_rename(Err(ShellFsError::Unavailable("禁止命令通道".into()))),
+            PasteNext::Fail(_)
+        ));
     }
 }

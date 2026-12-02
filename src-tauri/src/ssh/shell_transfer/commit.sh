@@ -1,0 +1,12 @@
+target=$(printf "$1"; printf x);
+target=${target%x};
+sidecar=$(printf "$2"; printf x);
+sidecar=${sidecar%x};
+replace=$3;
+mode=;
+real=;
+um=$(umask);
+trap "rm -f \"\$sidecar\"" EXIT;
+marcel_prepare;
+marcel_finish;
+exit 0;

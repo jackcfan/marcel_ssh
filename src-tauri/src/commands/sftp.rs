@@ -1,15 +1,16 @@
-use russh_sftp::protocol::OpenFlags;
 use serde::Serialize;
 use serde_json::json;
 use std::path::Path;
 use std::time::Duration;
 use tauri::{AppHandle, Manager, State};
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
 use crate::command_exec::{CancelReason, CommandSource, CommandTicket, SubmitOutcome};
 use crate::data::DataSourceId;
 use crate::emit_event;
 use crate::error::AppError;
+use crate::ssh::connection::SshManager;
+use crate::ssh::shell_fs::{self, ShortRemove};
+use crate::ssh::shell_transfer::{self, ReadAllError, UploadSize};
 use crate::util::{is_content_uri, shell_escape, validate_local_path, validate_sftp_remote_path};
 use crate::AppState;
 
@@ -27,11 +28,14 @@ pub(crate) use sftp_sysopen::cleanup_session_sysopen;
 use sftp_sysopen::sanitize_sysopen_component;
 pub use sftp_sysopen::OpenWithSystemResult;
 
-/// 远端长任务（压缩 / 解压）的显式超时。
+/// 远端长任务（压缩 / 解压 / 快速删除）的显式超时。
 /// 解压大文件夹/大压缩包可能远超命令执行默认的 120s（见
 /// [`crate::command_exec::ticket::DEFAULT_EXEC_TIMEOUT`]），停留在默认值
 /// 会让 UI 在任务中途误报「命令在 120 秒后超时」。与压缩路径共用同一上限。
-const REMOTE_TASK_TIMEOUT: Duration = Duration::from_secs(1800);
+///
+/// 改为引用 [`crate::ssh::shell_transfer::LONG_TASK_TIMEOUT`]：递归删除已迁移到
+/// 长任务 exec 通道，两条路径必须用同一个值，避免界面上的「超时分钟数」对不上。
+const REMOTE_TASK_TIMEOUT: Duration = crate::ssh::shell_transfer::LONG_TASK_TIMEOUT;
 
 /// 远端命令的「成功标记」判定：`echo OK` 必须**独占一行**。
 ///
@@ -52,9 +56,9 @@ pub struct FileEntry {
     pub mode: u32,
 }
 
-// 下面四个短小的元数据命令（列目录 / 建目录 / 重命名 / 取 mtime）走连接上共享的
-// SFTP 会话（`SshManager::with_shared_sftp`），省掉每次现开通道的三个往返；传输与
-// 文件正文读写仍各自独占通道（`open_sftp`），互不挤占。
+// 下面几个短小的元数据命令（列目录 / 建目录 / 重命名 / 删除 / 家目录 / mtime）
+// 走每条连接一个常驻的文件管理 shell（`shell_fs`），不再使用共享 SFTP 会话；文件
+// 正文读写与传输走独占 exec 通道（`shell_transfer`），互不挤占。
 
 #[tauri::command]
 pub async fn sftp_list_dir(
@@ -63,29 +67,21 @@ pub async fn sftp_list_dir(
     path: String,
 ) -> Result<Vec<FileEntry>, AppError> {
     let path = validate_sftp_remote_path(&path)?;
-    state
-        .ssh_manager
-        .with_shared_sftp(&session_id, |sftp| {
-            let path = path.clone();
-            async move {
-                let mut dir = sftp.read_dir(&path).await?;
-                let mut entries = Vec::new();
-                while let Some(entry) = dir.next() {
-                    let metadata = entry.metadata();
-                    entries.push(FileEntry {
-                        name: entry.file_name(),
-                        is_dir: metadata.is_dir(),
-                        is_file: metadata.is_regular(),
-                        is_symlink: metadata.is_symlink(),
-                        size: metadata.len(),
-                        mode: metadata.permissions.unwrap_or(0),
-                    });
-                }
-                Ok(entries)
-            }
+    let entries = shell_fs::list(&state.ssh_manager, &session_id, &path)
+        .await
+        .map_err(|error| error.into_app("读取目录", &path))?;
+    // `ShellEntry.mode` 已含文件类型位（前端 `modeToString` 读 `S_IFMT`），逐字段透传。
+    Ok(entries
+        .into_iter()
+        .map(|entry| FileEntry {
+            name: entry.name,
+            is_dir: entry.is_dir,
+            is_file: entry.is_file,
+            is_symlink: entry.is_symlink,
+            size: entry.size,
+            mode: entry.mode,
         })
-        .await?
-        .map_err(|e| AppError::Ssh(format!("读取目录失败: {}", e)))
+        .collect())
 }
 
 #[tauri::command]
@@ -95,48 +91,9 @@ pub async fn sftp_mkdir(
     path: String,
 ) -> Result<(), AppError> {
     let path = validate_sftp_remote_path(&path)?;
-    state
-        .ssh_manager
-        .with_shared_sftp(&session_id, |sftp| {
-            let path = path.clone();
-            async move { sftp.create_dir(path).await }
-        })
-        .await?
-        .map_err(|e| AppError::Ssh(format!("创建目录失败: {}", e)))
-}
-
-async fn sftp_remove_recursive(
-    sftp: &russh_sftp::client::SftpSession,
-    path: &str,
-    is_dir: bool,
-) -> Result<(), AppError> {
-    if is_dir {
-        let mut dir = sftp
-            .read_dir(path)
-            .await
-            .map_err(|e| AppError::Ssh(format!("读取目录失败: {}", e)))?;
-        while let Some(entry) = dir.next() {
-            let name = entry.file_name();
-            if name == "." || name == ".." {
-                continue;
-            }
-            let child = format!("{}/{}", path.trim_end_matches('/'), name);
-            let child_meta = entry.metadata();
-            // 目录项自身是符号链接时按文件删（删链接本身），绝不进链接目标递归：
-            // 服务端若在 READDIR 里回跟随后的属性，is_dir() 会为 true，跟着删就会
-            // 把链接目标目录里的内容一并删掉。
-            let child_is_dir = child_meta.is_dir() && !child_meta.is_symlink();
-            Box::pin(sftp_remove_recursive(sftp, &child, child_is_dir)).await?;
-        }
-        sftp.remove_dir(path)
-            .await
-            .map_err(|e| AppError::Ssh(format!("删除目录失败: {}", e)))?;
-    } else {
-        sftp.remove_file(path)
-            .await
-            .map_err(|e| AppError::Ssh(format!("删除文件失败: {}", e)))?;
-    }
-    Ok(())
+    shell_fs::mkdir(&state.ssh_manager, &session_id, &path)
+        .await
+        .map_err(|error| error.into_app("创建目录", &path))
 }
 
 #[tauri::command]
@@ -147,18 +104,31 @@ pub async fn sftp_remove(
     is_dir: bool,
 ) -> Result<(), AppError> {
     let path = validate_sftp_remote_path(&path)?;
-    let sftp = state.ssh_manager.open_sftp(&session_id).await?;
-    // 顶层 is_dir 来自前端双击/多选，不受本后端控制：符号链接目录必须先降级成
-    // 「删链接本身」，否则递归会走进链接目标。用 LSTAT 判链接（STAT 会跟随）。
-    let is_dir = if is_dir {
-        match sftp.symlink_metadata(&path).await {
-            Ok(meta) if meta.is_symlink() => false,
-            _ => true,
-        }
+    if !is_dir {
+        return shell_fs::remove_short(&state.ssh_manager, &session_id, &path, ShortRemove::File)
+            .await
+            .map_err(|error| error.into_app("删除", &path));
+    }
+    // 顶层 is_dir 来自前端双击/多选，不受后端控制：符号链接目录必须先降级成
+    // 「删链接本身」，否则递归会走进链接目标。`shell_fs::stat` 的数值跟随链接，
+    // 但 `is_symlink` 单独给出（等价于 LSTAT 判链接）。
+    let stat = shell_fs::stat(&state.ssh_manager, &session_id, &path)
+        .await
+        .map_err(|error| error.into_app("读取文件信息", &path))?;
+    if stat.is_symlink {
+        shell_fs::remove_short(&state.ssh_manager, &session_id, &path, ShortRemove::File)
+            .await
+            .map_err(|error| error.into_app("删除", &path))
     } else {
-        false
-    };
-    sftp_remove_recursive(&sftp, &path, is_dir).await
+        // 非空目录的递归删除是长任务：几十万个小文件远超命令默认的 120s。
+        shell_transfer::remove_recursive(
+            &state.ssh_manager,
+            &session_id,
+            &path,
+            shell_transfer::LONG_TASK_TIMEOUT,
+        )
+        .await
+    }
 }
 
 #[tauri::command]
@@ -200,14 +170,9 @@ pub async fn sftp_rename(
 ) -> Result<(), AppError> {
     let old_path = validate_sftp_remote_path(&old_path)?;
     let new_path = validate_sftp_remote_path(&new_path)?;
-    state
-        .ssh_manager
-        .with_shared_sftp(&session_id, |sftp| {
-            let (old_path, new_path) = (old_path.clone(), new_path.clone());
-            async move { sftp.rename(old_path, new_path).await }
-        })
-        .await?
-        .map_err(|e| AppError::Ssh(format!("重命名失败: {}", e)))
+    shell_fs::rename(&state.ssh_manager, &session_id, &old_path, &new_path)
+        .await
+        .map_err(|error| error.into_app("重命名", &old_path))
 }
 
 /// 文件管理器「复制 / 剪切 + 粘贴」：把 `src_path` 搬进 `dest_dir`，返回最终名字
@@ -553,36 +518,22 @@ pub async fn sftp_read_file(
     path: String,
 ) -> Result<ReadFileResult, AppError> {
     let path = validate_sftp_remote_path(&path)?;
-    let sftp = state.ssh_manager.open_sftp(&session_id).await?;
-    let metadata = sftp
-        .metadata(&path)
-        .await
-        .map_err(|e| AppError::Ssh(format!("读取文件信息失败: {}", e)))?;
 
-    if metadata.is_dir() {
-        return Err(AppError::Ssh("无法编辑目录".into()));
-    }
+    // 整读走 shell 传输引擎：stat 先做目录 / 体积准入，再开独占 exec 通道取正文。
+    // 分类错误各自还原原有文案（编辑器只认这三句），`mtime` 直接取 stat 结果。
+    let (data, stat) =
+        shell_transfer::read_all(&state.ssh_manager, &session_id, &path, MAX_EDITOR_FILE_SIZE)
+            .await
+            .map_err(|error| match error {
+                ReadAllError::IsDir => AppError::Ssh("无法编辑目录".into()),
+                ReadAllError::TooLarge(size) => AppError::Ssh(format!(
+                    "文件过大 ({} MB)，编辑器限制为 2 MB",
+                    size as f64 / 1_048_576.0
+                )),
+                ReadAllError::Other(error) => error,
+            })?;
 
-    let mtime = metadata.mtime.unwrap_or(0) as u64;
-
-    if metadata.len() > MAX_EDITOR_FILE_SIZE {
-        return Err(AppError::Ssh(format!(
-            "文件过大 ({} MB)，编辑器限制为 2 MB",
-            metadata.len() as f64 / 1_048_576.0
-        )));
-    }
-
-    let data = sftp
-        .read(&path)
-        .await
-        .map_err(|e| AppError::Ssh(format!("读取文件失败: {}", e)))?;
-
-    if data.len() > MAX_EDITOR_FILE_SIZE as usize {
-        return Err(AppError::Ssh(format!(
-            "文件过大 ({} MB)，编辑器限制为 2 MB",
-            data.len() as f64 / 1_048_576.0
-        )));
-    }
+    let mtime = stat.mtime;
 
     // strip BOM if present
     let has_bom = has_utf8_bom(&data);
@@ -598,7 +549,7 @@ pub async fn sftp_read_file(
     })
 }
 
-/// 登录用户的家目录（SFTP 服务器对 `.` 的规范化结果，即 OpenSSH `sftp` 一登录就落脚的
+/// 登录用户的家目录（`cd` 后 `pwd -P`，拿不到就用 `$HOME`，即登录 shell 一进来落脚的
 /// 目录）。文件管理器在「默认的 `/` 读不了」时用它兜底：serv00 这类共享主机的普通用户
 /// 没有根目录的读权限，从 `/` 起步只会得到 Permission denied。
 #[tauri::command]
@@ -606,14 +557,10 @@ pub async fn sftp_home_dir(
     state: State<'_, AppState>,
     session_id: String,
 ) -> Result<String, AppError> {
-    state
-        .ssh_manager
-        .with_shared_sftp(
-            &session_id,
-            |sftp| async move { sftp.canonicalize(".").await },
-        )
-        .await?
-        .map_err(|e| AppError::Ssh(format!("获取家目录失败: {}", e)))
+    shell_fs::home(&state.ssh_manager, &session_id)
+        .await
+        // 家目录没有具体路径，`path` 传空以省略路径段（避免「失败：：」）。
+        .map_err(|error| error.into_app("获取家目录", ""))
 }
 
 #[tauri::command]
@@ -623,20 +570,15 @@ pub async fn sftp_get_mtime(
     path: String,
 ) -> Result<u64, AppError> {
     let path = validate_sftp_remote_path(&path)?;
-    let metadata = state
-        .ssh_manager
-        .with_shared_sftp(&session_id, |sftp| {
-            let path = path.clone();
-            async move { sftp.metadata(path).await }
-        })
-        .await?
-        .map_err(|e| AppError::Ssh(format!("读取文件信息失败: {}", e)))?;
+    let stat = shell_fs::stat(&state.ssh_manager, &session_id, &path)
+        .await
+        .map_err(|error| error.into_app("读取文件信息", &path))?;
 
-    if metadata.is_dir() {
+    if stat.is_dir {
         return Err(AppError::Ssh("路径是目录，不是文件".into()));
     }
 
-    Ok(metadata.mtime.unwrap_or(0) as u64)
+    Ok(stat.mtime)
 }
 
 #[tauri::command]
@@ -648,35 +590,15 @@ pub async fn sftp_write_file(
     bom: Option<bool>,
 ) -> Result<(), AppError> {
     let path = validate_sftp_remote_path(&path)?;
-    let sftp = state.ssh_manager.open_sftp(&session_id).await?;
-    let temp_path = remote_sidecar_path(&path, "edit")?;
 
     // BOM 属于原文件字节的一部分：读端剥掉后由 `ReadFileResult.hasBom` 单独
     // 回传，写端据 `bom` 参数写回，缺省 false 即旧行为（不带 BOM）。
     let data = encode_file_content(&content, bom.unwrap_or(false));
 
-    let mut file = sftp
-        .open_with_flags(
-            &temp_path,
-            OpenFlags::CREATE | OpenFlags::TRUNCATE | OpenFlags::WRITE,
-        )
-        .await
-        .map_err(|e| AppError::Ssh(format!("打开远程文件失败: {}", e)))?;
-
-    if let Err(e) = tokio::io::AsyncWriteExt::write_all(&mut file, &data).await {
-        let _ = sftp.remove_file(&temp_path).await;
-        return Err(AppError::Ssh(format!("写入远程文件失败: {}", e)));
-    }
-
-    if let Err(e) = file.flush().await {
-        let _ = sftp.remove_file(&temp_path).await;
-        return Err(AppError::Ssh(format!("刷新远程文件失败: {}", e)));
-    }
-
-    drop(file);
-    commit_remote_temp_file(&sftp, &temp_path, &path, true).await?;
-
-    Ok(())
+    // `replace=true`：编辑器保存必须覆盖原文件。远端 sidecar + 原子提交
+    // （含符号链接解析与权限位还原）由 `shell_transfer::write_all` 内的 wrapper 完成，
+    // 不再由本地拼 SFTP 临时文件。
+    shell_transfer::write_all(&state.ssh_manager, &session_id, &path, &data, true).await
 }
 
 /// 进度事件节流阈值：距上次推送至少 100ms、或新增至少 1MB 才再推一次。
@@ -725,152 +647,45 @@ impl ProgressThrottle {
     }
 }
 
-/// 下载预取的并发 READ 数（与上传写并发同档：russh-sftp 默认 8）。
-const DOWNLOAD_PREFETCH_CONCURRENCY: usize = 8;
-
-/// 一次在途预取块的结果；`eof` = 服务器返回 SSH_FX_EOF。
-struct PrefetchedChunk {
-    offset: u64,
-    requested: u32,
-    data: Vec<u8>,
-    eof: bool,
-}
-
 /// 远程 → 本地文件的分块拷贝循环（含取消、进度事件、结尾 flush）。
 /// 返回实际写入字节数；上层负责对目标文件做失败清理。
 /// `pub(crate)`：Agent 传输工具（下载）复用同一流式实现。
 ///
-/// **滑动窗口预取**：高层 `fs::File` 的读是串行的，吞吐被「一个 RTT 一个块」
-/// 硬顶；这里在独占的裸 SFTP 会话上并发发 [`DOWNLOAD_PREFETCH_CONCURRENCY`]
-/// 个不同 offset 的 READ，按 offset 有序落盘（`RawSftpSession` 按 id 配对
-/// 响应，并发安全）。短读（服务器单次返回不足请求量）自动补读剩余段；
-/// EOF 早于预期时正常收束，由调用方的「写入 < 起始大小」校验兜底报错
-/// （与串行版一致）。
+/// 数据面已迁移到 shell 传输引擎（`shell_transfer::download`）：每次现开一条
+/// 独占 exec 通道跑 `cat`，按 stat 大小校验完整性。这里只保留与 GUI 相关的外壳：
+/// 进度事件节流（事件名 / payload 不变，前端传输中心无需改动）与落盘 sync_all。
+#[allow(clippy::too_many_arguments)]
 pub(crate) async fn stream_remote_to_local_file(
     app: &AppHandle,
-    raw: std::sync::Arc<russh_sftp::client::RawSftpSession>,
-    remote_handle: &str,
-    read_chunk: u32,
+    ssh: &SshManager,
+    session_id: &str,
+    remote_path: &str,
     local: &mut tokio::fs::File,
     cancel_rx: &mut tokio::sync::watch::Receiver<bool>,
     download_id: &str,
     total: u64,
 ) -> Result<u64, AppError> {
-    const EOF_STATUS: russh_sftp::protocol::StatusCode = russh_sftp::protocol::StatusCode::Eof;
-    let mut written: u64 = 0;
     let mut throttle = ProgressThrottle::new();
-    let mut inflight: tokio::task::JoinSet<Result<PrefetchedChunk, AppError>> = Default::default();
-    // offset → 数据：乱序完成的块按 offset 排好，等前驱到齐再落盘。
-    let mut ready: std::collections::BTreeMap<u64, Vec<u8>> = Default::default();
-    let mut next_issue: u64 = 0;
-    let mut next_write: u64 = 0;
-    let mut eof_seen = false;
-
-    // 发出一个 READ（offset, len）；预取与短读补读共用。
-    let mut issue = |inflight: &mut tokio::task::JoinSet<Result<PrefetchedChunk, AppError>>,
-                     offset: u64,
-                     len: u32| {
-        let raw = raw.clone();
-        let handle = remote_handle.to_string();
-        inflight.spawn(async move {
-            let result = raw.read(&handle, offset, len).await;
-            match result {
-                Ok(data) => Ok(PrefetchedChunk {
-                    offset,
-                    requested: len,
-                    data: data.data,
-                    eof: false,
-                }),
-                Err(russh_sftp::client::error::Error::Status(status))
-                    if status.status_code == EOF_STATUS =>
-                {
-                    Ok(PrefetchedChunk {
-                        offset,
-                        requested: len,
-                        data: Vec::new(),
-                        eof: true,
-                    })
-                }
-                Err(e) => Err(AppError::Ssh(format!("读取远程文件失败: {}", e))),
-            }
-        });
+    let mut on_progress = |written: u64| {
+        if throttle.should_emit(written) {
+            emit_event(
+                app,
+                "sftp-download-progress",
+                json!({ "downloadId": download_id, "written": written, "total": total }),
+            );
+        }
     };
 
-    loop {
-        check_cancelled(cancel_rx, "下载已取消")?;
-
-        // 窗口补位；EOF 后不再发新读（等在途的排干）。
-        while !eof_seen && inflight.len() < DOWNLOAD_PREFETCH_CONCURRENCY && next_issue < total {
-            let offset = next_issue;
-            let len = read_chunk.min((total - offset) as u32);
-            next_issue += len as u64;
-            issue(&mut inflight, offset, len);
-        }
-
-        if inflight.is_empty() {
-            break;
-        }
-
-        let joined = tokio::select! {
-            res = inflight.join_next() => res.expect("inflight 非空"),
-            _ = cancel_rx.changed() => return Err(AppError::Ssh("下载已取消".into())),
-        };
-        let chunk = joined.map_err(|e| AppError::Ssh(format!("下载任务失败: {}", e)))??;
-
-        if chunk.eof {
-            // 源文件比开始时小：与串行版一致地「读到 EOF 就收」，缺口由调用方
-            // 的完整性校验报错；在途的更高 offset 请求同样会以 EOF 回来。
-            eof_seen = true;
-            continue;
-        }
-        let requested = chunk.requested as u64;
-        let got = chunk.data.len() as u64;
-        ready.insert(chunk.offset, chunk.data);
-        if got < requested && !eof_seen {
-            // 短读：服务器单次返回不足请求量，剩余段立即补读。
-            issue(&mut inflight, chunk.offset + got, (requested - got) as u32);
-        }
-
-        // 按序落盘。
-        while let Some(data) = ready.remove(&next_write) {
-            check_cancelled(cancel_rx, "下载已取消")?;
-            tokio::select! {
-                result = local.write_all(&data) => {
-                    result.map_err(|e| AppError::Ssh(format!("写入本地文件失败: {}", e)))?;
-                }
-                _ = cancel_rx.changed() => return Err(AppError::Ssh("下载已取消".into())),
-            }
-            let n = data.len() as u64;
-            written += n;
-            next_write += n;
-
-            // 增长检测：实际写入一旦超过下载开始时的大小，说明源文件正在被
-            // 程序写入/追加（如活跃日志），立即停止。预取按起始大小封顶后，
-            // 此检查作为记账异常的兜底保险保留（检查放在进度事件之前，
-            // 避免 UI 闪现超 100% 的进度）。
-            if written > total {
-                return Err(AppError::Ssh(format!(
-                    "下载后大小与预期不一致：预期 {} 字节，实际写入 {} 字节，可能有程序正在更改此文件",
-                    total, written
-                )));
-            }
-
-            if throttle.should_emit(written) {
-                emit_event(
-                    app,
-                    "sftp-download-progress",
-                    json!({ "downloadId": download_id, "written": written, "total": total }),
-                );
-            }
-        }
-    }
-
-    tokio::select! {
-        result = local.flush() => {
-            result.map_err(|e| AppError::Ssh(format!("刷新本地文件失败: {}", e)))?;
-        }
-        _ = cancel_rx.changed() => return Err(AppError::Ssh("下载已取消".into())),
-    }
+    let written = shell_transfer::download(
+        ssh,
+        session_id,
+        remote_path,
+        total,
+        local,
+        cancel_rx,
+        &mut on_progress,
+    )
+    .await?;
 
     // 落盘：.part 接着要被 rename 成目标文件，先把数据 sync 到磁盘，
     // 避免断电/崩溃后在目标路径留下「文件在但内容空/半截」的假象
@@ -881,9 +696,6 @@ pub(crate) async fn stream_remote_to_local_file(
         }
         _ = cancel_rx.changed() => return Err(AppError::Ssh("下载已取消".into())),
     }
-
-    // 释放远端句柄（尽力而为；会话随 Arc 释放而结束）。
-    let _ = raw.close(remote_handle).await;
 
     Ok(written)
 }
@@ -915,31 +727,17 @@ pub async fn sftp_download_stream(
     let _cancel_registration = state.download_cancel.register(&download_id);
     let mut cancel_rx = _cancel_registration.receiver();
 
-    let sftp = state.ssh_manager.open_sftp(&session_id).await?;
-
-    let metadata = sftp
-        .metadata(&remote_path)
+    // 元数据走常驻文件管理 shell：只下载普通文件，`total` 同时是进度分母与
+    // 传输完整性判据（`shell_transfer::download` 校验「字节数 == stat 大小」）。
+    let stat = shell_fs::stat(&state.ssh_manager, &session_id, &remote_path)
         .await
-        .map_err(|e| AppError::Ssh(format!("获取文件信息失败: {}", e)))?;
+        .map_err(|error| error.into_app("获取文件信息", &remote_path))?;
 
-    if !metadata.is_regular() {
+    if !stat.is_file {
         return Err(AppError::Ssh("只能下载普通文件".into()));
     }
 
-    let total = metadata.len();
-
-    // 数据面走独占的裸会话（并发预取 READ）；上面那条高层会话只干了 stat。
-    let (raw, read_chunk) = state.ssh_manager.open_sftp_raw(&session_id).await?;
-    let raw = std::sync::Arc::new(raw);
-    let remote_handle = raw
-        .open(
-            &remote_path,
-            OpenFlags::READ,
-            russh_sftp::protocol::FileAttributes::default(),
-        )
-        .await
-        .map_err(|e| AppError::Ssh(format!("打开远程文件失败: {}", e)))?
-        .handle;
+    let total = stat.size;
 
     // Android SAF content:// 目标：由 ACTION_CREATE_DOCUMENT 刚创建的文档本身就是
     // 新文件，且 content URI 无法拼 .part 兄弟路径，直接写入目标；
@@ -952,9 +750,9 @@ pub async fn sftp_download_stream(
 
         let written = match stream_remote_to_local_file(
             &app,
-            raw,
-            &remote_handle,
-            read_chunk,
+            &state.ssh_manager,
+            &session_id,
+            &remote_path,
             &mut local,
             &mut cancel_rx,
             &download_id,
@@ -1000,9 +798,9 @@ pub async fn sftp_download_stream(
     // （stream_download_single_file，含 .part/.backup + 取消 + 完整性 + done 事件）。
     stream_download_single_file(
         &app,
-        raw,
-        &remote_handle,
-        read_chunk,
+        &state.ssh_manager,
+        &session_id,
+        &remote_path,
         total,
         &local_path,
         &download_id,
@@ -1051,11 +849,12 @@ async fn cleanup_stale_download_temp_files(local_path: &str, current_id: &str) {
 /// `agent-transfer-*` 前缀即可复用前端传输中心的监听与取消按钮）。
 /// 取消：`cancel_rx` 被置位即中止并清理 .part；调用方负责把 sender 注册进
 /// `AppState::download_cancel`（前端 `sftp_cancel_download` 按 id 触发）。
+#[allow(clippy::too_many_arguments)]
 pub(crate) async fn stream_download_single_file(
     app: &AppHandle,
-    raw: std::sync::Arc<russh_sftp::client::RawSftpSession>,
-    remote_handle: &str,
-    read_chunk: u32,
+    ssh: &SshManager,
+    session_id: &str,
+    remote_path: &str,
     total: u64,
     local_path: &str,
     download_id: &str,
@@ -1073,9 +872,9 @@ pub(crate) async fn stream_download_single_file(
 
     let result = stream_remote_to_local_file(
         app,
-        raw,
-        remote_handle,
-        read_chunk,
+        ssh,
+        session_id,
+        remote_path,
         &mut local,
         cancel_rx,
         download_id,
@@ -1294,142 +1093,6 @@ pub(crate) fn remote_sidecar_path(path: &str, label: &str) -> Result<String, App
     })
 }
 
-/// 创建上传 sidecar 失败时补查目标目录：部分服务器会把「目录存在但不可写」
-/// 也回成 No such file，只透传这一句无法判断下一步该怎么处理。
-async fn upload_open_error(
-    sftp: &russh_sftp::client::SftpSession,
-    remote_path: &str,
-    error: russh_sftp::client::error::Error,
-) -> AppError {
-    let parent = remote_parent_path(remote_path).unwrap_or("<未知目录>");
-    let detail = match sftp.metadata(parent).await {
-        Ok(metadata) if !metadata.is_dir() => {
-            format!("目标路径的父级不是目录：{parent}")
-        }
-        Ok(_) => {
-            format!("目标目录 {parent} 存在，但无法在其中创建文件；请检查目录写权限和磁盘空间")
-        }
-        Err(stat_error) => format!("目标目录 {parent} 不存在或当前不可访问（{stat_error}）"),
-    };
-    AppError::Ssh(format!("打开远程文件失败：{error}；{detail}"))
-}
-
-/// 解析提交目标：目标是符号链接时返回链接指向的真实文件路径，
-/// 让提交「写穿」链接（与 shell 里 `> link` 语义一致），而不是用普通文件
-/// 把链接替换掉。相对链接目标按链接所在目录解析；悬空链接（canonicalize
-/// 失败）退化为手工解析，因为用户的本意就是让那个路径出现文件。
-async fn resolve_commit_target(
-    sftp: &russh_sftp::client::SftpSession,
-    target_path: &str,
-) -> Result<String, AppError> {
-    let mut current = target_path.to_string();
-    // 上限 8 层：REALPATH 通常一次就解完，手工解析一次一层，防御链接环路。
-    for _ in 0..8 {
-        match sftp.symlink_metadata(&current).await {
-            Ok(meta) if meta.is_symlink() => {
-                if let Ok(real) = sftp.canonicalize(&current).await {
-                    current = real;
-                    continue;
-                }
-                let link = sftp
-                    .read_link(&current)
-                    .await
-                    .map_err(|e| AppError::Ssh(format!("解析符号链接失败: {}", e)))?;
-                current = if link.starts_with('/') {
-                    link
-                } else {
-                    match current.rfind('/') {
-                        Some(0) => format!("/{}", link),
-                        Some(idx) => format!("{}/{}", &current[..idx], link),
-                        None => link,
-                    }
-                };
-            }
-            _ => break,
-        }
-    }
-    Ok(current)
-}
-
-/// 提交后还原目标原有权限位：rename 不继承被覆盖 inode 的 mode（sidecar 是
-/// 新建文件，服务器按 umask 给 0644），不还原就会把 0600 的 .env / 脚本、
-/// 0755 的可执行文件悄悄放宽或改窄。失败只告警——数据已经提交成功，
-/// 这时报错会让调用方误以为没写进去。
-async fn restore_remote_permissions(
-    sftp: &russh_sftp::client::SftpSession,
-    target_path: &str,
-    mode: Option<u32>,
-) {
-    let Some(mode) = mode else {
-        return;
-    };
-    let mut attrs = russh_sftp::protocol::FileAttributes::empty();
-    // 只带 MODE 位（不含文件类型位），SETSTAT 只改权限，不动大小/时间。
-    attrs.permissions = Some(mode & 0o7777);
-    if let Err(e) = sftp.set_metadata(target_path, attrs).await {
-        log::warn!(
-            "[sftp] 还原远程文件权限位失败 {} (mode={:o}): {}",
-            target_path,
-            mode & 0o7777,
-            e
-        );
-    }
-}
-
-/// 把临时远端文件原子提交到目标路径（可覆盖或拒绝覆盖已有）。
-/// `pub(crate)`：Agent 传输工具复用（上传走临时文件 + 原子提交）。
-pub(crate) async fn commit_remote_temp_file(
-    sftp: &russh_sftp::client::SftpSession,
-    temp_path: &str,
-    target_path: &str,
-    allow_replace: bool,
-) -> Result<(), AppError> {
-    let target = resolve_commit_target(sftp, target_path).await?;
-
-    let existing = sftp.metadata(&target).await.ok();
-    if let Some(meta) = &existing {
-        if meta.is_dir() {
-            let _ = sftp.remove_file(temp_path).await;
-            return Err(AppError::Ssh("目标路径已存在同名目录".into()));
-        }
-        if !allow_replace {
-            let _ = sftp.remove_file(temp_path).await;
-            return Err(AppError::Ssh(
-                "远程文件已存在，请先删除或重命名再上传".into(),
-            ));
-        }
-    }
-    let preserve_mode = existing.as_ref().and_then(|meta| meta.permissions);
-
-    if existing.is_none() {
-        // 目标原先不存在：无权限位可还原；提交失败也要删 sidecar
-        //（其余失败路径都删，这里曾漏掉导致失败后残留隐藏临时文件）。
-        return match sftp.rename(temp_path, &target).await {
-            Ok(()) => Ok(()),
-            Err(e) => {
-                let _ = sftp.remove_file(temp_path).await;
-                Err(AppError::Ssh(format!("提交远程文件失败: {}", e)))
-            }
-        };
-    }
-
-    let backup_path = remote_sidecar_path(&target, "backup")?;
-    if let Err(e) = sftp.rename(&target, &backup_path).await {
-        let _ = sftp.remove_file(temp_path).await;
-        return Err(AppError::Ssh(format!("备份远程文件失败: {}", e)));
-    }
-
-    if let Err(e) = sftp.rename(temp_path, &target).await {
-        let _ = sftp.rename(&backup_path, &target).await;
-        let _ = sftp.remove_file(temp_path).await;
-        return Err(AppError::Ssh(format!("提交远程文件失败: {}", e)));
-    }
-
-    let _ = sftp.remove_file(&backup_path).await;
-    restore_remote_permissions(sftp, &target, preserve_mode).await;
-    Ok(())
-}
-
 #[tauri::command]
 pub async fn sftp_upload_stream(
     app: AppHandle,
@@ -1444,8 +1107,6 @@ pub async fn sftp_upload_stream(
 
     let _cancel_registration = state.upload_cancel.register(&upload_id);
     let mut cancel_rx = _cancel_registration.receiver();
-
-    let sftp = state.ssh_manager.open_sftp(&session_id).await?;
 
     // content:// URI（Android SAF）：经 fs 插件按 fd 打开，大小从 fd 的 metadata 取
     // （ContentResolver 通常返回真实文件 fd，fstat 可得 size；个别 provider 返回
@@ -1478,13 +1139,15 @@ pub async fn sftp_upload_stream(
     // （stream_upload_single_file，含 sidecar + 取消 + 完整性校验 + done 事件）。
     stream_upload_single_file(
         &app,
-        &sftp,
+        &state.ssh_manager,
+        &session_id,
         &mut local_file,
         total,
         size_known,
         &remote_path,
         &upload_id,
         &mut cancel_rx,
+        false,
     )
     .await
 }
@@ -1497,108 +1160,51 @@ pub async fn sftp_upload_stream(
 /// `agent-transfer-*` 前缀即可复用前端传输中心的监听与取消按钮）。
 /// 取消：`cancel_rx` 被置位即中止并清理 sidecar（调用方负责把 sender 注册进
 /// `AppState::upload_cancel`，前端 `sftp_cancel_upload` 按 id 触发）。
+///
+/// 数据面已迁移到 shell 传输引擎：`size_known=false`（Android content:// 的
+/// pipe provider）映射为 [`UploadSize::Unknown`]，走远端两阶段提交；已知大小则
+/// 由远端 wrapper 逐字节校验后才 `mv`。本地只保留进度事件节流外壳。
+#[allow(clippy::too_many_arguments)]
 pub(crate) async fn stream_upload_single_file(
     app: &AppHandle,
-    sftp: &russh_sftp::client::SftpSession,
+    ssh: &SshManager,
+    session_id: &str,
     local_file: &mut tokio::fs::File,
     total: u64,
     size_known: bool,
     remote_path: &str,
     upload_id: &str,
     cancel_rx: &mut tokio::sync::watch::Receiver<bool>,
+    allow_replace: bool,
 ) -> Result<(), AppError> {
-    let temp_remote_path = remote_sidecar_path(remote_path, "upload")?;
-
-    let remote_file = sftp
-        .open_with_flags(
-            &temp_remote_path,
-            OpenFlags::CREATE | OpenFlags::TRUNCATE | OpenFlags::WRITE,
-        )
-        .await;
-
-    let mut remote_file = match remote_file {
-        Ok(file) => file,
-        Err(error) => return Err(upload_open_error(sftp, remote_path, error).await),
+    let size = if size_known {
+        UploadSize::Known(total)
+    } else {
+        UploadSize::Unknown
     };
 
-    let mut buf = vec![0u8; 131072];
-    let mut written: u64 = 0;
     let mut throttle = ProgressThrottle::new();
-
-    let result: Result<(), AppError> = async {
-        loop {
-            check_cancelled(cancel_rx, "上传已取消")?;
-
-            let n = tokio::select! {
-                result = local_file.read(&mut buf) => {
-                    result.map_err(|e| AppError::Ssh(format!("读取本地文件失败: {}", e)))?
-                }
-                _ = cancel_rx.changed() => return Err(AppError::Ssh("上传已取消".into())),
-            };
-
-            if n == 0 {
-                break;
-            }
-
-            tokio::select! {
-                result = tokio::io::AsyncWriteExt::write_all(&mut remote_file, &buf[..n]) => {
-                    result.map_err(|e| AppError::Ssh(format!("写入远程文件失败: {}", e)))?;
-                }
-                _ = cancel_rx.changed() => return Err(AppError::Ssh("上传已取消".into())),
-            }
-
-            written += n as u64;
-
-            // 增长检测（与下载侧同构）：实际读取一旦超过开始时的 stat 大小，
-            // 说明本地文件正被程序追加（如活跃日志）。继续读会一路追着增长的
-            // EOF 上传、进度字节数超过 total，最后报一句无意义的「上传不完整」。
-            // 检查放在进度事件之前，避免 UI 闪现超 100% 的进度。
-            // size_known=false（如 content:// 的 pipe provider）时 total 不可信，跳过。
-            if size_known && written > total {
-                return Err(AppError::Ssh(format!(
-                    "上传后大小与预期不一致：预期 {} 字节，实际 {} 字节，可能有程序正在更改此文件",
-                    total, written
-                )));
-            }
-
-            if throttle.should_emit(written) {
-                emit_event(
-                    app,
-                    "sftp-upload-progress",
-                    json!({ "uploadId": upload_id, "written": written, "total": total }),
-                );
-            }
+    let mut on_progress = |written: u64| {
+        if throttle.should_emit(written) {
+            emit_event(
+                app,
+                "sftp-upload-progress",
+                json!({ "uploadId": upload_id, "written": written, "total": total }),
+            );
         }
+    };
 
-        tokio::select! {
-            result = remote_file.flush() => {
-                result.map_err(|e| AppError::Ssh(format!("刷新远程文件失败: {}", e)))?;
-            }
-            _ = cancel_rx.changed() => return Err(AppError::Ssh("上传已取消".into())),
-        }
-
-        Ok(())
-    }
-    .await;
-
-    if result.is_err() {
-        let _ = sftp.remove_file(&temp_remote_path).await;
-        return result;
-    }
-
-    if size_known && written != total {
-        let _ = sftp.remove_file(&temp_remote_path).await;
-        return Err(AppError::Ssh(format!(
-            "上传不完整：预期 {} 字节，实际上传 {} 字节",
-            total, written
-        )));
-    }
-
-    if let Err(e) = check_cancelled(cancel_rx, "上传已取消") {
-        let _ = sftp.remove_file(&temp_remote_path).await;
-        return Err(e);
-    }
-    commit_remote_temp_file(sftp, &temp_remote_path, remote_path, false).await?;
+    shell_transfer::upload(
+        ssh,
+        session_id,
+        remote_path,
+        local_file,
+        size,
+        allow_replace,
+        cancel_rx,
+        &mut on_progress,
+    )
+    .await?;
 
     emit_event(app, "sftp-upload-done", json!({ "uploadId": upload_id }));
 
@@ -1821,16 +1427,14 @@ pub async fn sftp_preview_image(
         return Err(AppError::Ssh("远端文件名包含非法字符".into()));
     }
 
-    let sftp = state.ssh_manager.open_sftp(&session_id).await?;
-
-    let metadata = sftp
-        .metadata(&remote_path)
+    // 元数据走常驻文件管理 shell；预览只接受普通文件。
+    let stat = shell_fs::stat(&state.ssh_manager, &session_id, &remote_path)
         .await
-        .map_err(|e| AppError::Ssh(format!("读取文件信息失败: {}", e)))?;
-    if !metadata.is_regular() {
+        .map_err(|error| error.into_app("读取文件信息", &remote_path))?;
+    if !stat.is_file {
         return Err(AppError::Ssh("只能预览普通文件".into()));
     }
-    let total = metadata.len();
+    let total = stat.size;
     if total > MAX_PREVIEW_IMAGE_BYTES {
         return Err(AppError::Ssh(format!(
             "图片过大 ({} MB)，预览上限为 {} MB，请使用下载功能",
@@ -1859,44 +1463,14 @@ pub async fn sftp_preview_image(
     let local_path = temp_dir.join(&safe_basename);
     let temp_part_path = format!("{}.part", local_path.to_string_lossy());
 
-    // 流式下载到 .part 文件，完成后 rename
-    let mut remote = sftp
-        .open_with_flags(&remote_path, OpenFlags::READ)
-        .await
-        .map_err(|e| AppError::Ssh(format!("打开远程文件失败: {}", e)))?;
-
+    // 流式下载到 .part 文件，完成后 rename。预览是后台临时文件，没有用户取消入口，
+    // 这里给一个永不触发的取消源；进度事件保持旧协议（每段一次，不做节流）。
     let mut local = tokio::fs::File::create(&temp_part_path)
         .await
         .map_err(|e| AppError::Ssh(format!("创建本地临时文件失败: {}", e)))?;
 
-    let mut buf = vec![0u8; 131072];
-    let mut written: u64 = 0;
-
-    loop {
-        let n = remote
-            .read(&mut buf)
-            .await
-            .map_err(|e| AppError::Ssh(format!("读取远程文件失败: {}", e)))?;
-        if n == 0 {
-            break;
-        }
-        local
-            .write_all(&buf[..n])
-            .await
-            .map_err(|e| AppError::Ssh(format!("写入本地文件失败: {}", e)))?;
-        written += n as u64;
-
-        // 增长检测：实际写入一旦超过下载开始时的大小，说明源文件正在被
-        // 程序写入/追加，立即停止（否则会一路追着增长的 EOF 下不完）。
-        // 检查放在进度事件之前，避免 UI 闪现超 100% 的进度。
-        if written > total {
-            let _ = tokio::fs::remove_file(&temp_part_path).await;
-            return Err(AppError::Ssh(format!(
-                "下载后大小与预期不一致：预期 {} 字节，实际 {} 字节，可能有程序正在更改此文件",
-                total, written
-            )));
-        }
-
+    let (_cancel_tx, mut cancel_rx) = tokio::sync::watch::channel(false);
+    let mut on_progress = |written: u64| {
         emit_event(
             &app,
             "sftp-preview-progress",
@@ -1906,17 +1480,30 @@ pub async fn sftp_preview_image(
                 "total": total,
             }),
         );
-    }
+    };
 
-    local
-        .flush()
-        .await
-        .map_err(|e| AppError::Ssh(format!("刷新本地文件失败: {}", e)))?;
+    let written = match shell_transfer::download(
+        &state.ssh_manager,
+        &session_id,
+        &remote_path,
+        total,
+        &mut local,
+        &mut cancel_rx,
+        &mut on_progress,
+    )
+    .await
+    {
+        Ok(written) => written,
+        Err(e) => {
+            drop(local);
+            let _ = tokio::fs::remove_file(&temp_part_path).await;
+            return Err(e);
+        }
+    };
     drop(local);
-    drop(remote);
 
     // 下载完整性收尾校验：写入少于下载开始时的大小才是中途真的断了
-    // （增长场景已在循环内拦截并报错，不会走到这里）。
+    // （增长场景已在传输引擎内拦截并报错，不会走到这里）。
     if written < total {
         let _ = tokio::fs::remove_file(&temp_part_path).await;
         return Err(AppError::Ssh(format!(
@@ -2042,77 +1629,30 @@ pub async fn sftp_cancel_sysopen(
 mod tests {
     use super::{
         cleanup_stale_download_temp_files, encode_file_content, error_text,
-        extract_failure_message, has_utf8_bom, is_system_path, progress_due, upload_open_error,
-        AppError, Duration, Path, MAX_PREVIEW_IMAGE_BYTES, PROGRESS_MIN_BYTES,
-        PROGRESS_MIN_INTERVAL,
+        extract_failure_message, has_utf8_bom, is_system_path, progress_due, AppError, Duration,
+        Path, MAX_PREVIEW_IMAGE_BYTES, PROGRESS_MIN_BYTES, PROGRESS_MIN_INTERVAL,
     };
-    use russh_sftp::client::error::Error as SftpError;
-    use russh_sftp::client::SftpSession;
-    use russh_sftp::protocol::{Attrs, FileAttributes, StatusCode};
-    use russh_sftp::server;
 
-    struct DirectoryState {
-        exists: bool,
-    }
-
-    impl server::Handler for DirectoryState {
-        type Error = StatusCode;
-
-        fn unimplemented(&self) -> Self::Error {
-            StatusCode::OpUnsupported
-        }
-
-        fn stat(
-            &mut self,
-            id: u32,
-            _path: String,
-        ) -> impl std::future::Future<Output = Result<Attrs, Self::Error>> + Send {
-            let result = if self.exists {
-                Ok(Attrs {
-                    id,
-                    attrs: FileAttributes {
-                        permissions: Some(0o040755),
-                        ..FileAttributes::default()
-                    },
-                })
-            } else {
-                Err(StatusCode::NoSuchFile)
-            };
-            async move { result }
-        }
-    }
-
-    async fn directory_state_session(exists: bool) -> SftpSession {
-        let (client_io, server_io) = tokio::io::duplex(64 * 1024);
-        server::run(server_io, DirectoryState { exists }).await;
-        SftpSession::new(client_io).await.expect("SFTP 握手")
-    }
-
-    #[tokio::test]
-    async fn upload_open_error_distinguishes_missing_and_unwritable_directory() {
-        let open_error = SftpError::Status(russh_sftp::protocol::Status {
-            id: 1,
-            status_code: StatusCode::NoSuchFile,
-            error_message: "No such file".into(),
-            language_tag: String::new(),
-        });
-
-        let missing = directory_state_session(false).await;
-        let message = upload_open_error(&missing, "/gone/file.txt", open_error.clone())
-            .await
-            .to_string();
+    #[test]
+    fn remote_sidecar_path_stays_next_to_target() {
+        // 与人类编辑器同款：临时文件与目标同目录，rename 才是同文件系统的原子替换
+        let sidecar = super::remote_sidecar_path("./notes.txt", "edit").unwrap();
         assert!(
-            message.contains("目标目录 /gone 不存在或当前不可访问"),
-            "{message}"
+            sidecar.starts_with("./.notes.txt.marcel-edit-"),
+            "{}",
+            sidecar
         );
-        assert!(message.contains("No such file"), "{message}");
 
-        let unwritable = directory_state_session(true).await;
-        let message = upload_open_error(&unwritable, "/readonly/file.txt", open_error)
-            .await
-            .to_string();
-        assert!(message.contains("目标目录 /readonly 存在"), "{message}");
-        assert!(message.contains("请检查目录写权限和磁盘空间"), "{message}");
+        let abs = super::remote_sidecar_path("/etc/ssh/sshd_config", "edit").unwrap();
+        assert!(
+            abs.starts_with("/etc/ssh/.sshd_config.marcel-edit-"),
+            "{}",
+            abs
+        );
+
+        // 裸相对名（无 '/'）算不出 sidecar：调用方必须先补成 './name' 或绝对路径
+        assert!(super::remote_sidecar_path("notes.txt", "edit").is_err());
+        assert!(super::remote_sidecar_path("./notes.txt", "edit").is_ok());
     }
 
     #[test]

@@ -48,7 +48,7 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::sync::Mutex;
 use tokio::time::Instant;
 
-use super::{is_hidden_name, rel_segments, RemoteEntry, StorageError, SyncStorage};
+use super::{is_hidden_name, rel_segments, RemoteEntry, StorageError, SyncSftpAccess, SyncStorage};
 use crate::config::connections::ConnectionStore;
 use crate::config::settings::AppSettings;
 use crate::data::JsonStore;
@@ -417,7 +417,9 @@ impl Inner {
         // 家目录：同时验证「SFTP 子系统可用」。拿不到就不留这条连接。
         let home = match self
             .ssh
-            .with_shared_sftp(&sid, |sftp| async move { sftp.canonicalize(".").await })
+            .with_shared_sftp(&SyncSftpAccess::new(), &sid, |sftp| async move {
+                sftp.canonicalize(".").await
+            })
             .await
         {
             Ok(Ok(home)) => home,
@@ -546,7 +548,12 @@ impl Inner {
         if let Some(c) = slot.as_ref() {
             return Ok(c.clone());
         }
-        let channel = Arc::new(self.ssh.open_sftp(&s.id).await.map_err(open_fail)?);
+        let channel = Arc::new(
+            self.ssh
+                .open_sftp(&SyncSftpAccess::new(), &s.id)
+                .await
+                .map_err(open_fail)?,
+        );
         *slot = Some(channel.clone());
         Ok(channel)
     }
@@ -567,7 +574,7 @@ impl Inner {
             }
             let made = self
                 .ssh
-                .with_shared_sftp(&s.id, |sftp| {
+                .with_shared_sftp(&SyncSftpAccess::new(), &s.id, |sftp| {
                     let path = path.clone();
                     async move {
                         match sftp.create_dir(path.clone()).await {
@@ -755,7 +762,7 @@ impl SyncStorage for SftpStorage {
                 async move {
                     let r = inner
                         .ssh
-                        .with_shared_sftp(&s.id, |sftp| {
+                        .with_shared_sftp(&SyncSftpAccess::new(), &s.id, |sftp| {
                             let abs = abs.clone();
                             async move {
                                 match sftp.read_dir(abs.clone()).await {
@@ -881,7 +888,7 @@ impl SyncStorage for SftpStorage {
                 async move {
                     let r = inner
                         .ssh
-                        .with_shared_sftp(&s.id, |sftp| {
+                        .with_shared_sftp(&SyncSftpAccess::new(), &s.id, |sftp| {
                             let abs = abs.clone();
                             async move { remove_tree(&sftp, &abs).await }
                         })

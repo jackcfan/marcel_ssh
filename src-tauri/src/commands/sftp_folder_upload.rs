@@ -4,17 +4,18 @@
 //! 远端 unzip 解压。阶段进度经 `sftp-folder-upload-status` 事件推送，
 //! 字节进度复用 `sftp-upload-progress`，完成复用 `sftp-upload-done`。
 
-use russh_sftp::protocol::OpenFlags;
 use serde_json::json;
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use tauri::AppHandle;
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
 use crate::command_exec::CommandSource;
 use crate::emit_event;
 use crate::error::AppError;
+use crate::ssh::connection::SshManager;
+use crate::ssh::shell_fs::{self, FsErrorKind, ShellFsError, ShortRemove};
+use crate::ssh::shell_transfer::{self, UploadSize};
 use crate::util::{shell_escape, validate_local_path, validate_sftp_remote_path};
 
 use super::{
@@ -180,23 +181,18 @@ fn collect_local_top_level_names(dir: &Path) -> Result<Vec<String>, AppError> {
     Ok(names)
 }
 
+/// 列出远端目录顶层的名字。协议层的 `list` 已经过滤掉 `.` / `..`，这里直接取
+/// `name`；失败一律转成用户可见错误（不能把「读不到目录」当成空目录，否则冲突
+/// 预检会静默放行并覆盖远端已有条目）。
 async fn collect_remote_top_level_names(
-    sftp: &russh_sftp::client::SftpSession,
-    remote_path: &str,
+    ssh: &SshManager,
+    session_id: &str,
+    dir: &str,
 ) -> Result<Vec<String>, AppError> {
-    let mut dir = sftp
-        .read_dir(remote_path)
+    let entries = shell_fs::list(ssh, session_id, dir)
         .await
-        .map_err(|e| AppError::Ssh(format!("读取远端目录失败: {}", e)))?;
-    let mut names = Vec::new();
-    while let Some(entry) = dir.next() {
-        let name = entry.file_name();
-        if name == "." || name == ".." {
-            continue;
-        }
-        names.push(name);
-    }
-    Ok(names)
+        .map_err(|error| error.into_app("读取远端目录", dir))?;
+    Ok(entries.into_iter().map(|entry| entry.name).collect())
 }
 
 fn find_name_collisions(local_names: &[String], remote_names: &[String]) -> Vec<String> {
@@ -252,10 +248,8 @@ pub(super) async fn upload_folder_stream(
 
     if flat {
         let local_names = collect_local_top_level_names(local)?;
-        let sftp_check = state.ssh_manager.open_sftp(&session_id).await?;
-        let remote_names = collect_remote_top_level_names(&sftp_check, &remote_path).await;
-        drop(sftp_check);
-        let remote_names = remote_names?;
+        let remote_names =
+            collect_remote_top_level_names(&state.ssh_manager, &session_id, &remote_path).await?;
         let collisions = find_name_collisions(&local_names, &remote_names);
         if !collisions.is_empty() {
             return Err(AppError::Ssh(format!(
@@ -264,11 +258,18 @@ pub(super) async fn upload_folder_stream(
             )));
         }
     } else {
-        let sftp_check = state.ssh_manager.open_sftp(&session_id).await?;
-        if sftp_check.metadata(&remote_path).await.is_ok() {
-            return Err(AppError::Ssh(
-                "远端已存在同名目录，请重命名或选择上传到当前目录".into(),
-            ));
+        // `stat` 成功即目标已存在；只有远端明确回「不存在」才继续上传。通道故障 /
+        // 权限不足等错误必须原样上报——把它当成「不存在」会直接覆盖远端目录。
+        match shell_fs::stat(&state.ssh_manager, &session_id, &remote_path).await {
+            Ok(_) => {
+                return Err(AppError::Ssh(
+                    "远端已存在同名目录，请重命名或选择上传到当前目录".into(),
+                ));
+            }
+            Err(ShellFsError::Rejected(FsErrorKind::Missing)) => {}
+            Err(error) => {
+                return Err(error.into_app("检查远端目录", &remote_path));
+            }
         }
     }
 
@@ -355,81 +356,44 @@ pub(super) async fn upload_folder_stream(
     // 打包体积同样不设上限（压缩包大小由目录内容决定，超限与否不再由本机判定）。
     emit_folder_upload_status(&app, &upload_id, "uploading", 0, total);
 
-    let sftp = state.ssh_manager.open_sftp(&session_id).await?;
-
     let tmp_remote = format!("/tmp/marcel-upload-{}.zip", uuid::Uuid::new_v4());
 
-    let mut remote_file = sftp
-        .open_with_flags(
-            &tmp_remote,
-            OpenFlags::CREATE | OpenFlags::TRUNCATE | OpenFlags::WRITE,
-        )
-        .await
-        .map_err(|e| {
-            let _ = tokio::fs::remove_file(&zip_path);
-            AppError::Ssh(format!("创建远程临时文件失败: {}", e))
-        })?;
-
     let mut local_file = tokio::fs::File::open(&zip_path).await.map_err(|e| {
-        let _ = tokio::fs::remove_file(&zip_path);
+        let _ = std::fs::remove_file(&zip_path);
         AppError::Ssh(format!("打开本地zip文件失败: {}", e))
     })?;
 
-    let mut buf = vec![0u8; 131072];
-    let mut written: u64 = 0;
-    // 同一套进度节流：这段循环每个 chunk 会发两条事件（进度 + 阶段状态），
-    // 一个 2GB 的包按 128KB 切是 3 万多次事件，全打给前端 store。
+    // 同一套进度节流：数据面每 128KB 回调一次，但只有节流放行才发事件（进度 +
+    // 阶段状态两条）。一个 2GB 的包按 128KB 切是 3 万多次回调，全打给前端 store
+    // 没有意义。
     let mut throttle = ProgressThrottle::new();
-
-    let upload_result: Result<(), AppError> = async {
-        loop {
-            check_cancelled(&cancel_rx, "上传已取消")?;
-
-            let n = tokio::select! {
-                result = local_file.read(&mut buf) => {
-                    result.map_err(|e| AppError::Ssh(format!("读取本地zip文件失败: {}", e)))?
-                }
-                _ = cancel_rx.changed() => return Err(AppError::Ssh("上传已取消".into())),
-            };
-
-            if n == 0 {
-                break;
-            }
-
-            tokio::select! {
-                result = tokio::io::AsyncWriteExt::write_all(&mut remote_file, &buf[..n]) => {
-                    result.map_err(|e| AppError::Ssh(format!("写入远程文件失败: {}", e)))?;
-                }
-                _ = cancel_rx.changed() => return Err(AppError::Ssh("上传已取消".into())),
-            }
-
-            written += n as u64;
-
-            if !throttle.should_emit(written) {
-                continue;
-            }
-
-            emit_event(
-                &app,
-                "sftp-upload-progress",
-                json!({ "uploadId": &upload_id, "written": written, "total": total }),
-            );
-            emit_folder_upload_status(&app, &upload_id, "uploading", written, total);
+    let mut on_progress = |written: u64| {
+        if !throttle.should_emit(written) {
+            return;
         }
+        emit_event(
+            &app,
+            "sftp-upload-progress",
+            json!({ "uploadId": &upload_id, "written": written, "total": total }),
+        );
+        emit_folder_upload_status(&app, &upload_id, "uploading", written, total);
+    };
 
-        tokio::select! {
-            result = remote_file.flush() => {
-                result.map_err(|e| AppError::Ssh(format!("刷新远程文件失败: {}", e)))?;
-            }
-            _ = cancel_rx.changed() => return Err(AppError::Ssh("上传已取消".into())),
-        }
-
-        Ok(())
-    }
+    // 临时包固定用 replace=false：文件名带 uuid，理论上不会撞名；真撞上说明远端
+    // /tmp 已有别人的文件，覆盖它比报错更危险。大小已知，走单通道校验后提交。
+    let upload_result = shell_transfer::upload(
+        &state.ssh_manager,
+        &session_id,
+        &tmp_remote,
+        &mut local_file,
+        UploadSize::Known(total),
+        false,
+        &mut cancel_rx,
+        &mut on_progress,
+    )
     .await;
 
-    drop(remote_file);
-    drop(sftp);
+    drop(local_file);
 
     let _ = tokio::fs::remove_file(&zip_path).await;
 
@@ -437,14 +401,14 @@ pub(super) async fn upload_folder_stream(
     // 成功）都必须删掉远端临时压缩包。原实现只在「上传失败」时删，成功或
     // 解压失败都会把整包 zip 永远留在 /tmp。
     let outcome: Result<(), AppError> = async {
-        if upload_result.is_err() {
-            return upload_result;
-        }
+        let uploaded = upload_result?;
 
-        if written != total {
+        // shell_transfer 的成功判据已经是「远端收满 `total` 字节且 wrapper 提交
+        // 成功」，这里再核一次，防止将来数据面实现变化后静默放过不完整上传。
+        if uploaded != total {
             return Err(AppError::Ssh(format!(
                 "上传不完整：预期 {} 字节，实际上传 {} 字节",
-                total, written
+                total, uploaded
             )));
         }
 
@@ -475,9 +439,15 @@ pub(super) async fn upload_folder_stream(
     }
     .await;
 
-    if let Ok(sftp) = state.ssh_manager.open_sftp(&session_id).await {
-        let _ = sftp.remove_file(&tmp_remote).await;
-    }
+    // 收尾清理临时包：失败不影响主结果（临时文件残留在 /tmp 比误报上传失败更
+    // 可接受），与原先 SFTP 的清理语义一致。
+    let _ = shell_fs::remove_short(
+        &state.ssh_manager,
+        &session_id,
+        &tmp_remote,
+        ShortRemove::File,
+    )
+    .await;
 
     outcome
 }

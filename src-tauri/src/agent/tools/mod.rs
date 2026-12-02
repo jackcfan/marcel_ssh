@@ -58,7 +58,7 @@ pub mod question;
 pub mod render_html;
 pub mod search;
 pub mod suggest_next;
-// SFTP 远端探测（stat）：调度器「写前必须已读」预检里「远端目标存在吗」的回落实现。
+// 远端文件探测（shell stat）：调度器「写前必须已读」预检里「远端目标存在吗」的回落实现。
 pub(crate) mod sftp_probe;
 pub mod sftp_transfer;
 pub mod skill;
@@ -700,7 +700,7 @@ pub trait AgentTool: Send + Sync {
     /// **本机侧问题**：这个工具的目标（`semantics.path_arg` 指的那个路径）现在存在吗？
     ///
     /// 默认 `None` = 「不由本机回答」，dispatcher 回落到远端实现
-    /// （`remote_file_exists`，SFTP stat）。它的唯一用途是 `PathWrite::Overwrite`
+    /// （`remote_file_exists`，远端 shell stat）。它的唯一用途是 `PathWrite::Overwrite`
     /// 的写前检查：**「覆盖已存在文件前必须先读过」这一半与机器无关**，但「目标在
     /// 不在」必须问对机器 —— 拿本机路径去 stat 服务器，结论毫无意义（本机没有的
     /// 文件在服务器上可能有，反之亦然）。
@@ -719,7 +719,7 @@ pub trait AgentTool: Send + Sync {
     /// 把原因回给模型，不打开审批对话框。
     ///
     /// 默认 `None` = 「不由本机回答」，dispatcher 回落到远端实现
-    /// （`file_ops::preview_edit_for_approval`，读 SFTP 上的同名路径）。本机工具
+    /// （`file_ops::preview_edit_for_approval`，读远端 shell 上的同名路径）。本机工具
     /// **必须**回答：`None` 会让审批面板展示服务器上那个同名文件的 diff —— 比
     /// 没有预览更糟。
     async fn preview_write(
@@ -1489,7 +1489,7 @@ static BUILTIN_TOOLS_DESKTOP: &[BuiltinToolSpec] = &[
     //   话本机编辑永远过不了写前检查（模型读了也记不上账）；
     // - 「目标存在吗」（`PathWrite::Overwrite` 的存在性检查）必须问对机器：两个本机
     //   写工具实现 [`AgentTool::target_exists`]（本机 stat），dispatcher 拿到
-    //   `Some` 就不再调 `remote_file_exists`（SFTP stat）；
+    //   `Some` 就不再调 `remote_file_exists`（远端 shell stat）；
     // - 「审批前预演」：`local_edit_file` 声明 `preview_before_approval` 并实现
     //   [`AgentTool::preview_write`]（`local_fs::read` + `file_ops` 的纯逻辑），
     //   产出与远端 `edit_file` 逐字同形的 diff metadata；

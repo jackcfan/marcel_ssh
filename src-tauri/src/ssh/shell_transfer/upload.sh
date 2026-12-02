@@ -1,0 +1,22 @@
+target=$(printf "$1"; printf x);
+target=${target%x};
+size=$2;
+replace=$3;
+mode=;
+real=;
+um=$(umask);
+marcel_prepare;
+umask 077;
+case "$target" in
+*/*) dir=${target%/*};;
+*) dir=.;;
+esac;
+base=${target##*/};
+sidecar="$dir/.$base.marcel-upload-$$";
+trap "rm -f \"\$sidecar\"" EXIT;
+trap "rm -f \"\$sidecar\"; exit 1" HUP INT TERM;
+head -c "$size" > "$sidecar" || exit 4;
+got=$(wc -c < "$sidecar") || exit 4;
+[ "$got" -eq "$size" ] || { echo E:SHORT "$got" >&2; exit 5; };
+marcel_finish;
+exit 0;

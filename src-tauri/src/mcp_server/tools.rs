@@ -155,7 +155,7 @@ impl ToolRegistry {
     fn list_connections_schema() -> serde_json::Value {
         json!({
             "name": "list_connections",
-            "description": "列出所有已保存的 SSH 连接。返回连接的 ID、名称、主机地址等基本信息，不包含密码或私钥。",
+            "description": "列出所有已保存的 SSH 连接。返回连接的 ID、名称、主机地址、标签等基本信息，不包含密码或私钥。",
             "inputSchema": {
                 "type": "object",
                 "properties": {},

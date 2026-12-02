@@ -1,6 +1,6 @@
-//! SFTP file transfer tools (upload_file / download_file).
+//! Remote file transfer tools (upload_file / download_file).
 //!
-//! Uses the SFTP subsystem protocol for binary-safe file transfers.
+//! 数据面走 shell 传输引擎（独占 exec 通道，binary-safe）。
 //! 传输实现与用户 SFTP 面板**共用同一流式核心**
 //! （commands::sftp::{stream_upload_single_file, stream_download_single_file}），
 //! 不在此重复字节拷贝逻辑；本文件只做参数解析 / 本地路径校验（绝对路径 +
@@ -9,7 +9,6 @@
 //! （互斥 + 记账 + 事件）。桌面专属工具（移动端不注册）。
 
 use async_trait::async_trait;
-use russh_sftp::protocol::OpenFlags;
 use serde_json::json;
 use std::path::{Component, Path, PathBuf};
 use tauri::Manager;
@@ -17,8 +16,10 @@ use tauri_plugin_dialog::DialogExt;
 use tokio::fs;
 
 use crate::agent::risk::Disposition;
+use crate::agent::tools::file_ops::error_text;
 use crate::agent::tools::{AgentTool, ToolContext, ToolOutput};
 use crate::error::AppError;
+use crate::ssh::shell_fs::{self, ShellFsError};
 
 /// Hard ceiling for a single transfer to prevent runaway memory use.
 /// 「大文件」阈值：超过它不会直接开传，而是把决定权交回模型 —— 必须显式传
@@ -775,11 +776,15 @@ fn remote_file_name(remote: &str) -> Option<String> {
 }
 
 /// 探测 `path` 在远端是否为已存在的目录。
-/// `metadata` 失败（不存在 / stat 错误）一律按非目录处理——目标若是要新建的
-/// 文件路径，stat 失败正是预期；真正不可达的错误会由后续写操作自己报出。
-async fn remote_is_dir(sftp: &russh_sftp::client::SftpSession, path: &str) -> bool {
-    match sftp.metadata(path).await {
-        Ok(m) => m.is_dir(),
+/// stat 失败（不存在 / 通道故障）一律按非目录处理——目标若是要新建的文件路径，
+/// stat 失败正是预期；真正不可达的错误会由后续写操作自己报出。
+async fn remote_is_dir(
+    ssh: &crate::ssh::connection::SshManager,
+    session_id: &str,
+    path: &str,
+) -> bool {
+    match shell_fs::stat(ssh, session_id, path).await {
+        Ok(stat) => stat.is_dir,
         Err(_) => false,
     }
 }
@@ -847,7 +852,8 @@ fn validate_upload_remote_file_name(name: &str) -> Result<(), AppError> {
 ///   - `remote_path` 是已存在目录 → 拼本地原名（兼容用户给目录不带尾斜杠）；
 ///   - 否则 → `remote_path` 本身就是完整目标文件路径（新建或覆盖该文件）。
 async fn resolve_upload_remote_path(
-    sftp: &russh_sftp::client::SftpSession,
+    ssh: &crate::ssh::connection::SshManager,
+    session_id: &str,
     local_path_buf: &Path,
     remote_path: &str,
     params: &serde_json::Value,
@@ -870,7 +876,7 @@ async fn resolve_upload_remote_path(
         (remote_path.to_string(), name.to_string())
     } else if remote_path.ends_with('/') || remote_path.ends_with('\\') {
         (remote_path.to_string(), local_name.clone())
-    } else if remote_is_dir(sftp, remote_path).await {
+    } else if remote_is_dir(ssh, session_id, remote_path).await {
         // 已存在目录（不带尾斜杠）→ 当目录用。
         (format!("{}/", remote_path), local_name.clone())
     } else {
@@ -985,7 +991,7 @@ async fn upload_execute(
         return Ok(ToolOutput::fail("upload_file", "empty remote_path"));
     }
     // remote_path 与用户 SFTP 面板走同一条校验（绝对路径、无 `..`）：否则
-    // `../x` 这类相对路径会落到远端 SFTP 的当前目录，与工具描述承诺的
+    // `../x` 这类相对路径会落到远端 shell 的当前目录，与工具描述承诺的
     // 「服务器上的路径」不是一回事。
     let remote_path = match validate_upload_remote_path(remote_path) {
         Ok(p) => p,
@@ -1054,26 +1060,23 @@ async fn upload_execute(
         .map(|n| n.to_string_lossy().into_owned())
         .unwrap_or_else(|| "upload".to_string());
 
-    // 先打开 SFTP：失败就不建传输条目，避免条目悬挂在 active；且目标路径的
-    // 目录/文件判定需要 sftp 探测。
-    let sftp = match ctx.ssh.open_sftp(&ctx.session_id).await {
-        Ok(s) => s,
+    // 解析最终远端目标（shell stat 探测式：remote_path 是目录还是完整文件路径）。
+    // 这里不预先开通道：探测失败按「不是目录」处理（与旧 metadata 口径一致），
+    // 真正的连接故障由后续上传自己报出，不会给传输中心留下悬挂条目。
+    let final_remote = match resolve_upload_remote_path(
+        &ctx.ssh,
+        &ctx.session_id,
+        &local_path_buf,
+        &remote_path,
+        &params,
+    )
+    .await
+    {
+        Ok(p) => p,
         Err(e) => {
-            return Ok(ToolOutput::fail(
-                format!("upload {}", remote_path),
-                format!("SFTP unavailable: {}", e),
-            ))
+            return Ok(ToolOutput::fail("upload_file", e.to_string()));
         }
     };
-
-    // 解析最终远端目标（探测式：remote_path 是目录还是完整文件路径）。
-    let final_remote =
-        match resolve_upload_remote_path(&sftp, &local_path_buf, &remote_path, &params).await {
-            Ok(p) => p,
-            Err(e) => {
-                return Ok(ToolOutput::fail("upload_file", e.to_string()));
-            }
-        };
 
     // 取消 watch 注册进统一取消表（前端传输中心「取消」按钮按 id 触发）。
     let _cancel_registration = state.upload_cancel.register(&transfer_id);
@@ -1114,15 +1117,19 @@ async fn upload_execute(
     );
 
     // 共享流式核心：sidecar 临时文件 + 进度事件 + 取消 + 完整性校验 + 原子提交。
+    // 数据面已迁到 shell 传输引擎，签名收 `ssh + session_id`；上传不允许覆盖
+    // （与用户面板一致，目标已存在由远端 wrapper 报错）。
     let result = crate::commands::sftp::stream_upload_single_file(
         &ctx.app_handle,
-        &sftp,
+        &ctx.ssh,
+        &ctx.session_id,
         &mut local_file,
         size,
         true,
         &final_remote,
         &transfer_id,
         &mut cancel_rx,
+        false,
     )
     .await;
 
@@ -1369,31 +1376,32 @@ async fn download_execute(
 
     // 先探测远端文件与大小（在碰本机一侧之前）：文件不存在 / 不是普通文件 /
     // 超过 1GB 且模型没有确认时直接失败，不让用户先白选一次保存位置。
-    let sftp = match ctx.ssh.open_sftp(&ctx.session_id).await {
-        Ok(s) => s,
-        Err(e) => {
+    // `total` 直接取 shell stat 的结果（与后续下载通道的准入判据同源）。
+    let stat = match shell_fs::stat(&ctx.ssh, &ctx.session_id, remote_path).await {
+        Ok(stat) => stat,
+        Err(error) => {
             return Ok(ToolOutput::fail(
                 format!("download {}", remote_path),
-                format!("SFTP unavailable: {}", e),
+                match error {
+                    ShellFsError::Unavailable(detail) => {
+                        format!("remote file access unavailable: {}", detail)
+                    }
+                    other => format!(
+                        "remote stat failed: {}",
+                        error_text(other.into_app("读取文件信息", remote_path))
+                    ),
+                },
             ))
         }
     };
-    let meta = match sftp.metadata(remote_path).await {
-        Ok(m) => m,
-        Err(e) => {
-            return Ok(ToolOutput::fail(
-                format!("download {}", remote_path),
-                format!("获取远程文件信息失败: {}", e),
-            ))
-        }
-    };
-    if !meta.is_regular() {
+    // `stat` 跟随符号链接：链接到普通文件算可下载，链接到目录 / 悬空链接都不算。
+    if !stat.is_file {
         return Ok(ToolOutput::fail(
             format!("download {}", remote_path),
             "只能下载普通文件".to_string(),
         ));
     }
-    let total = meta.len();
+    let total = stat.size;
     // 下载不做 user_pick 豁免：保存对话框选的是落点，不等于「这么大也值得下载」。
     // 内网/本机目标不打扰（闸门只在公网目标上生效）。
     if large_transfer_needs_confirmation(ctx, total, allow_large_transfer(&params), false).await {
@@ -1450,34 +1458,6 @@ async fn download_execute(
     let transfer_id = crate::agent::transfer::new_transfer_id();
     let task_id = ctx.task_id.clone().unwrap_or_default();
 
-    // 数据面换独占的裸会话（并发预取 READ，见 stream_remote_to_local_file）；
-    // 上面的高层会话只干了 stat。打开失败在真正开始传输前就拦下。
-    let (raw, read_chunk) = match ctx.ssh.open_sftp_raw(&ctx.session_id).await {
-        Ok(pair) => pair,
-        Err(e) => {
-            return Ok(ToolOutput::fail(
-                format!("download {}", remote_path),
-                format!("SFTP unavailable: {}", e),
-            ))
-        }
-    };
-    let raw = std::sync::Arc::new(raw);
-    let remote_handle = match raw
-        .open(
-            remote_path,
-            OpenFlags::READ,
-            russh_sftp::protocol::FileAttributes::default(),
-        )
-        .await
-    {
-        Ok(h) => h.handle,
-        Err(e) => {
-            return Ok(ToolOutput::fail(
-                format!("download {}", remote_path),
-                format!("打开远程文件失败: {}", e),
-            ))
-        }
-    };
     let file_name = resolved
         .file_name()
         .map(|n| n.to_string_lossy().into_owned())
@@ -1525,11 +1505,12 @@ async fn download_execute(
     );
 
     // 共享流式核心：.part 临时文件 + 进度事件 + 取消 + 完整性校验 + 原子替换。
+    // 数据面已迁到 shell 传输引擎；`total` 已在上面 stat 得到，这里直接传入。
     let result = crate::commands::sftp::stream_download_single_file(
         &ctx.app_handle,
-        raw,
-        &remote_handle,
-        read_chunk,
+        &ctx.ssh,
+        &ctx.session_id,
+        remote_path,
         total,
         &resolved.display().to_string(),
         &transfer_id,

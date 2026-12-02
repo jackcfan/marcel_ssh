@@ -23,7 +23,15 @@
 
 - GUI 文件管理器、Agent 文件工具、MCP `sftp_*` 工具在 SFTP 被 chroot / 限制的服务器上
   恢复正常，并与终端看到同一棵目录树。
-- 会话内的文件操作不再依赖 SFTP 子系统。
+- 会话内的文件操作**完全不使用 SFTP 协议**（不开 SFTP 子系统、不做兜底）。迁移完成后，
+  除同步存储适配器外，工程里不再有任何代码打开 SFTP 会话。
+  - 用编译期约束防止回退：`SshManager::open_sftp` / `with_shared_sftp` 增加一个只有同步
+    模块能构造的令牌参数（`crate::sync::storage::SyncSftpAccess`，构造函数
+    `pub(in crate::sync)`）。会话文件功能里新写的 SFTP 调用拿不到令牌，编译失败，不靠人工
+    审查。（不能直接把方法可见性写成 `pub(in crate::sync)`：可见性路径必须是方法所在模块的
+    祖先模块，而这些方法定义在 `crate::ssh` 里。）
+  - 范围只限**协议**：Tauri 命令名、MCP 工具名、事件名、模块名里的 `sftp_*` 字样保留，
+    属于对外契约（MCP 外部调用方依赖工具名），不改名。
 - 保持现有对外契约不变：Tauri 命令名、MCP 工具名、前端事件名、参数字段、返回结构。
 - 保持现有行为语义：进度、取消、原子落盘、权限位保留、大小完整性校验、路径校验、
   压缩 / 解压 / 粘贴 / 快速删除。
@@ -46,8 +54,16 @@
 - 批量小文件的通道启动成本约 470ms（仓库内既有实测），需要靠归档传输摊薄。
 - CI 在 Windows 上跑 Rust 测试：真实 `sh` 的集成测试只能 `#[cfg(unix)]` 门控，
   Windows 上依赖协议解析单测与伪后端测试。
-- 路径一律经 `validate_sftp_remote_path` 与 `shell_escape` 处理；不允许把外部字符串
-  拼进 shell 脚本。
+- 路径一律先经 `validate_sftp_remote_path`；不允许把外部字符串拼进 shell 脚本文本。
+  - 常驻 shell：请求写进 `sh` 的 stdin，由 `sh` 自己解析，路径用 `shell_escape`
+    （单引号字符串可跨行，含 `\n` 的路径也能正确传递）。
+  - 独占 exec 通道：sshd 会用**用户的登录 shell** 执行 `$SHELL -c '<命令>'`，登录 shell
+    可能是 csh / tcsh / fish。csh 不允许单引号内换行，fish 的转义规则也不同，所以命令行
+    必须与登录 shell 无关：脚本体写成**单行**（`;` 连接、不含单引号与 `!`），路径参数
+    用**八进制转义编码**（见「exec 通道参数编码」）。
+- **前置验证**：JumpServer / koko 堡垒机是否支持 exec 通道须在动工前实测。本设计以 exec
+  可用为硬前提且不做 SFTP 兜底；若 koko 拒绝 exec，堡垒机用户的文件功能会从可用变为
+  不可用，需先就堡垒机场景另行决策后再进入实施。
 
 ## 备选方案
 
@@ -130,11 +146,14 @@ stderr 统一丢弃，错误通过显式 `E:<reason>` 码返回；需要错误�
 
 ### 请求 / 响应
 
-每次写一行：`marcel_<op> '<shell_escape 后的路径>' [附加参数] <id>\n`。
+每次写一个请求：`marcel_<op> '<shell_escape 后的路径>' [附加参数] <id>\n`。
 
-响应是 NUL 分隔记录，`BEGIN:<id>` 开头、`END:<id>` 结尾（与现有 `path_shell` 同构）。
-路径不一定含换行：**含 `\n` / `\r` 的路径在本层明确拒绝**（现有 `shell_escape` 的行协议
-无法承载），前端列目录仍可展示，但导航 / 操作给出清晰错误。这是已知的小退化。
+响应是 NUL 分隔记录，以 `__MARCEL_FS_BEGIN__:<id>` 开头、`__MARCEL_FS_END__:<id>` 结尾
+（沿用 `path_shell` 的长标记，降低与文件名撞车的概率）。
+
+含 `\n` / `\r` 的路径**不需要拒绝**：`shell_escape` 产生的单引号字符串可以跨行，`sh`
+会一直读到闭合引号；响应以 NUL 分帧，文件名里的换行也不会破坏帧（`path_shell` 已有
+测试 `keeps_names_with_newlines_and_unicode`）。
 
 ### 操作
 
@@ -152,6 +171,11 @@ stderr 统一丢弃，错误通过显式 `E:<reason>` 码返回；需要错误�
 
 - `rename` **目标已存在时拒绝**（当前 SFTP rename 在 OpenSSH 上如此）。先 `[ -e ] || [ -L ]`
   预检，再 `mv`；竞态窗口接受。
+- `rename` **只在同一文件系统内执行**：先比较源与目标父目录的设备号（GNU / busybox
+  `stat -c %d`，BSD `stat -f %d`），不同则返回 `E:xdev`。跨文件系统的 `mv` 实际是复制 + 删除，
+  大目录要跑数分钟：会占住常驻 shell、触发超时作废通道，关通道时 `sh` 收到 HUP 还可能把
+  `mv` 打断在一半，留下半拷贝目标。`E:xdev` 由调用方（粘贴的“剪切”）改走独占长通道执行
+  `mv`，与递归删除同一套长任务 / 取消语义。
 - `mkdir` 不递归；MCP 上传的“自动建父目录”用 `mkdirp`（`mkdir -p`）。
 - `rm`（常驻 shell 内只处理短操作）：文件 `rm -f`；非递归目录用 `rmdir`，保留 MCP 现在
   “非递归也能删空目录”的语义；**递归目录不在常驻 shell 上执行**，改走独占长通道
@@ -160,7 +184,8 @@ stderr 统一丢弃，错误通过显式 `E:<reason>` 码返回；需要错误�
   可能继续跑完；对外文案必须如实说明。
 - 列表：`is_dir` 用 `[ -d ]`（跟随链接），`is_symlink` 用 `[ -L ]`，`is_file` 用 `[ -f ]`；
   符号链接目录既标 dir 又标 symlink，与前端现有展示兼容。
-- `home`：`cd && pwd -P`，兜底 `printf '%s' "$HOME"`。
+- `home`：`(cd && pwd -P)`，兜底 `printf '%s' "$HOME"`。放在子 shell 里执行，不改变常驻
+  shell 自己的工作目录。
 
 ### 跨平台元数据
 
@@ -168,9 +193,15 @@ stderr 统一丢弃，错误通过显式 `E:<reason>` 码返回；需要错误�
 
 1. `stat -c '%s %a %Y' /` 可用 → GNU / busybox 风格；
 2. 否则 `stat -f '%z %Lp %m' /` 可用 → BSD 风格；
-3. 列目录优先 `find <dir> -mindepth 1 -maxdepth 1 -printf '%y\0%s\0%m\0%T@\0%f\0'`
-   （GNU）；不支持则退回逐个条目 `stat` 的 POSIX 循环（busybox / BSD）。
+3. 列目录优先 `find <dir> -mindepth 1 -maxdepth 1 -printf '%y\0%Y\0%s\0%m\0%T@\0%f\0'`
+   （GNU）。`%y` 不跟随链接（给出 `l`），`%Y` 跟随链接（给出所指类型），两者合起来才能
+   让“指向目录的符号链接”既标 dir 又标 symlink；悬空链接的 `%Y` 为 `N`。
+   不支持 `-printf` 时退回 POSIX 方案（busybox / BSD）：**一次** `stat` 调用批量处理
+   `"$p".* "$p"*` 展开出的全部条目，超过 ARG_MAX 时分批。不能逐个条目 fork `stat`：
+   上万条目的目录（如 `/usr/lib`）会远超请求超时。
 4. 都不行 → 返回明确错误（“远端缺少 stat / find，无法列目录”），不静默降级成错误数据。
+5. mtime 统一按**整秒**解析：GNU `%T@` 带小数（`1700000000.123…`），`stat -c %Y` 与 BSD
+   `%m` 是整数。列表、`stat`、`sftp_get_mtime` 必须同一口径，否则编辑冲突检测会误报。
 
 ### 失效与重试
 
@@ -181,37 +212,64 @@ stderr 统一丢弃，错误通过显式 `E:<reason>` 码返回；需要错误�
 
 ## 传输协议
 
+### exec 通道参数编码
+
+独占通道的命令行会先经过用户登录 shell 解析，所以所有路径参数都编码成**每个字节一个
+八进制转义**（`/a` → `'\057\141'`），由脚本在 `sh` 里用 `printf` 还原：
+
+```
+p=$(printf "$1"; printf x); p=${p%x}
+```
+
+- 编码后只剩 `\`、数字和外层单引号：sh / bash / zsh / fish / csh 都把它当字面量
+  （fish 单引号内只转义 `\'` 与 `\\`，而编码结果里 `\` 后面总是数字）；
+- 格式串里只有 `\ooo` 转义、没有 `%`，`printf` 不会误解析；八进制转义是 POSIX `printf` 的标准能力；
+- 追加 `x` 再去掉，是为了保住命令替换会吞掉的尾部换行；
+- 含换行、单引号、非 UTF-8 字节的路径都能原样传递，不需要任何路径限制。
+
+脚本体是单行（`;` 连接），用 `sh -c '<脚本>' sh <编码参数…>` 执行；脚本体内不出现单引号与 `!`。
+下文为了可读写成多行，实现时要拼成一行。
+
 ### 下载
 
-打开独占通道，远端执行 `sh -c 'exec cat -- "$1"' sh '<转义路径>'`。
+打开独占通道，远端执行 `sh -c 'p=…解码 $1…; exec cat -- "$p"' sh '<编码路径>'`。
 
 - 客户端逐块读 `ChannelMsg::Data`，写入本地 `.part`，进度按字节数上报；
 - `ChannelMsg::ExtendedData` 收集 stderr，结束后拼进错误文案；
 - 完整性：下载前 `stat` 得到 `total`；读取超过 `total` 立即报“文件在传输中被修改”，
   少于 `total` 报“下载不完整”；收尾沿用现有 `.part → sync_all → rename` 与备份恢复逻辑；
+- 成功的判据是**字节数等于 `total` 且 ExitStatus 为 0**，两者缺一不可。通道在拿到
+  ExitStatus 之前就关闭，按失败处理（清理 `.part`、报错），不能只凭字节数宣称成功；
 - 取消：`eof` + `close` 通道，本地 `.part` 由现有清理逻辑删除；
 - 预览图用 `head -c <上限>`（当前 50MB）；编辑器 / Agent 读取 ≤2MB 时用 `cat` 整读。
 
 ### 上传
 
-打开独占通道，远端执行一个不依赖外部脚本文件的 `sh -c` wrapper（路径与大小经
-`shell_escape` 作为参数传入）：
+打开独占通道，远端执行一个不依赖外部脚本文件的 `sh -c` wrapper（路径经八进制编码、
+大小与 replace 是纯数字，作为参数传入；实现时拼成单行）：
 
 ```
-target=$1; size=$2; replace=$3
+mode=; real=
+target=$(printf "$1"; printf x); target=${target%x}; size=$2; replace=$3
+marcel_mode() { stat -c %a "$1" 2>/dev/null || stat -f %Lp "$1" 2>/dev/null; }
+u=$(umask); umask 077
 if [ -e "$target" ] || [ -L "$target" ]; then
   [ "$replace" = 1 ] || { echo E:EXISTS >&2; exit 3; }
   if [ -L "$target" ]; then
     real=$(readlink -f "$target" 2>/dev/null) && [ -n "$real" ] && target=$real
   fi
-  mode=$(marcel_mode "$target")
 fi
-sidecar="$(dirname "$target")/.$(basename "$target").marcel-upload-$$"
-trap 'rm -f "$sidecar"' EXIT HUP INT TERM
+[ -d "$target" ] && { echo E:ISDIR >&2; exit 7; }
+[ -e "$target" ] && mode=$(marcel_mode "$target")
+[ -n "$mode" ] || mode=$(printf %o $(( 0666 & ~0$u )))
+dir=${target%/*}; base=${target##*/}
+sidecar="$dir/.$base.marcel-upload-$$"
+trap 'rm -f "$sidecar"' EXIT
+trap 'rm -f "$sidecar"; exit 1' HUP INT TERM
 head -c "$size" > "$sidecar" || exit 4
 got=$(wc -c < "$sidecar") || exit 4
-[ "$got" = "$size" ] || { echo E:SHORT "$got" >&2; exit 5; }
-[ -n "$mode" ] && chmod "$mode" "$sidecar" 2>/dev/null
+[ "$got" -eq "$size" ] || { echo E:SHORT "$got" >&2; exit 5; }
+chmod "$mode" "$sidecar" 2>/dev/null
 mv -f "$sidecar" "$target" || exit 6
 trap - EXIT
 exit 0
@@ -219,8 +277,23 @@ exit 0
 
 要点：
 
-- **wrapper 是独立 `sh -c`，不依赖常驻 shell 的初始化**：`marcel_mode`（`stat` 风格探测）
-  与 `readlink -f` 可用性都在 wrapper 内部自带一次探测；相对通道启动的 470ms 可忽略，
+- **目标是目录时拒绝**（`E:ISDIR`）。这一步必须放在符号链接解析之后：否则 `mv -f` 会把
+  sidecar **移进**该目录并返回 0，表面上传成功，实际在目录里留下一个隐藏文件。
+  与现有 `commit_remote_temp_file` 的“目标路径已存在同名目录”一致。
+- `wc -c` 用**数值比较** `-eq`：BSD / macOS 的 `wc -c` 输出带前导空格（`"       5"`），
+  按字符串比较永远不相等。
+- 信号 trap 必须自己 `exit`：POSIX sh 里给 HUP / INT / TERM 设 trap 会替换掉默认的退出动作，
+  handler 跑完后脚本会继续往下执行。EXIT trap 单独设置，只负责清理。
+- `mode=` / `real=` 显式清空，不继承同名环境变量。
+- `umask 077`：sidecar 在传输期间只对本人可读，避免覆盖 0600 文件时内容短暂外泄。
+  目标原本不存在时，提交前按**原 umask** 算出常规权限（`0666 & ~umask`）再 `chmod`，
+  保证新建文件的最终权限与现状一致。
+- sidecar 路径用参数展开（`${target%/*}`）派生，不用 `dirname` / `basename`：命令替换会
+  吞掉文件名的尾部换行。目标是 `/x` 时 `dir` 为空，sidecar 为 `/.x.…`，仍然正确。
+  `readlink -f` 结果走命令替换，指向“以换行结尾的文件名”的链接会被解析错，这种情况接受。
+
+- **wrapper 是独立 `sh -c`，不依赖常驻 shell 的初始化**：`marcel_mode`（GNU / BSD 两种
+  `stat` 依次尝试）与 `readlink -f` 可用性都在 wrapper 内部自带；相对通道启动的 470ms 可忽略，
   换来「取 mode + 解析链接 + 提交」在同一 shell 内完成，竞态窗口最小。
 - **只在收到字节数与声明大小完全一致时提交**。取消 / 断线会让 `head` 提前 EOF，
   `wc -c` 不匹配 → 删除 sidecar、绝不 `mv`，不会把半截文件覆盖到目标。
@@ -228,7 +301,8 @@ exit 0
 - `replace=1`：编辑器、sysopen、Agent 写文件、MCP 上传。符号链接目标用 `readlink -f`
   解析后“写穿”（与现有 `commit_remote_target` 语义一致）；`readlink -f` 不可用时退化为
   替换链接本身。
-- 权限位：提交前 `chmod` 还原旧目标 mode，失败只告警（数据已提交，不报错）。
+- 权限位：提交前 `chmod` 还原旧目标 mode（新文件用原 umask 下的默认权限），失败只告警
+  （数据照常提交，不报错）。
 - 客户端：逐块 `channel.data()`，结束 `eof()`，等待 `ExitStatus`；非 0 退出读 stderr
   翻成中文错误。通道在拿到 ExitStatus 前消失 → 报“提交结果未知”，不宣称成功。
 - 取消：提前 `eof` + `close`，远端 wrapper 走短数据分支清理 sidecar。
@@ -296,13 +370,18 @@ sidecar 窗口；两阶段模式只服务罕见的未知大小 provider。
 
 ## 安全
 
-- 所有路径先 `validate_sftp_remote_path`（绝对路径、拒绝 `..` / NUL），再 `shell_escape`；
-  shell 函数内部只使用 `$1` / `$2`，不把路径拼进脚本文本，避免注入。
-- 删除：GUI 与 Agent 的删除本来就是对应用户 / 模型意图；MCP `sftp_delete` 保留
-  `external_executor::check_remote_path`（受保护路径策略），并在 `shell_fs::rm` 层拒绝
-  `"/"`（防止 `rm -rf /`）。
-- 上传 wrapper 的 sidecar 由 `dirname` / `basename` 派生，路径经参数传入；`trap` 保证
-  失败 / 取消都删除临时文件。
+- 所有路径先 `validate_sftp_remote_path`（绝对路径、拒绝 `..` / NUL）。常驻 shell 用
+  `shell_escape`，独占通道用八进制编码；脚本内部只使用 `$1` / `$2`，不把路径拼进脚本文本，
+  避免注入。
+- 删除：GUI 与 Agent 的删除本来就对应用户 / 模型的意图；MCP `sftp_delete` 保留
+  `external_executor::check_remote_path`（受保护路径策略）。
+- 删除路径的规范化与拒绝放在**常驻 shell 删除与独占长通道递归删除共用的入口**，不能只放在
+  `shell_fs::rm`（递归删除不经过它，而 `rm -rf /` 恰恰是递归场景）：
+  - 先去掉末尾的 `/`：`rm -rf /a/link/` 会顺着“末尾带斜杠的符号链接”删掉目标目录的内容，
+    违背“不跟随符号链接”；
+  - 规范化后为 `/` 的一律拒绝。
+- 上传 wrapper 的 sidecar 用参数展开派生，路径经参数传入；`trap` 保证失败 / 取消 / 收到
+  信号时都删除临时文件。
 - 「快速删除」「压缩」「解压」「粘贴」继续走现有 `command_exec`（含远端长任务超时与
   取消语义），不变；普通递归删除与 MCP 递归删除走独占长通道，语义与「快速删除」一致。
 
@@ -319,10 +398,14 @@ sidecar 窗口；两阶段模式只服务罕见的未知大小 provider。
 
 ## 测试策略
 
-- **协议纯逻辑**：请求编码、NUL 记录解析、GNU / BSD / busybox 三种 `stat` / `find` 输出
-  的解析、错误码映射 —— 全部普通单测。
+- **协议纯逻辑**：请求编码、八进制参数编码、NUL 记录解析、GNU / BSD / busybox 三种
+  `stat` / `find` 输出的解析（含 `%T@` 小数秒截断、`%y`/`%Y` 组合）、错误码映射、删除路径
+  规范化（尾 `/`、拒绝 `/`）—— 全部普通单测。
+- **编码往返**：`#[cfg(unix)]` 用本机 `sh` 解码含换行、尾部换行、单引号、`%`、`\`、非 UTF-8
+  字节的路径，断言逐字节一致。
 - **真实 sh**：`#[cfg(unix)]` 用本机 `sh` 跑一遍启动、ls / stat / mkdir / rename / rm /
-  home，以及上传 wrapper 的正常 / 短数据 / 取消路径（参考 `path_shell` 现有测试）。
+  home，以及上传 wrapper 的正常 / 短数据 / 取消 / 目标是目录 / 符号链接写穿 / 新文件权限
+  路径（参考 `path_shell` 现有测试）。
   Windows CI 跳过。
 - **伪后端**：把命令编排从具体实现里抽出来，用假 `ShellFs` / 假传输实现测试 GUI 命令的
   编排、取消、事件、错误文案（替换现在基于假 `SftpSession` 的测试）。
@@ -331,7 +414,10 @@ sidecar 窗口；两阶段模式只服务罕见的未知大小 provider。
   - GNU / busybox（Alpine）/ BSD（如可用）三种远端；
   - 大文件（>1GB）上传下载、传输中取消、传输中断线；
   - 已有目标覆盖 / 不覆盖、权限位（0600 / 0755）保留、符号链接写穿；
-  - JumpServer/koko 堡垒机：长上传期间是否触发空闲计时（需要实测）；
+  - JumpServer/koko 堡垒机：是否支持 exec（**动工前**验证，见「约束」）；长上传期间是否
+    触发空闲计时；
+  - 登录 shell 为 fish / tcsh 的账号：上传 / 下载 / 递归删除（验证命令行与登录 shell 无关）；
+  - 跨文件系统剪切粘贴（`E:xdev` 改走长通道）；
   - MCP 四工具 + Agent 读写删。
 
 ## 实施顺序（计划阶段细化）
@@ -342,7 +428,9 @@ sidecar 窗口；两阶段模式只服务罕见的未知大小 provider。
    `sftp_read_file` / `sftp_write_file` / 预览 / sysopen。
 4. Agent `SftpBackend` → `ShellBackend`，迁移 transfer / probe。
 5. MCP `SftpExecutor` 迁移并改为流式。
-6. 文件夹上传、粘贴、递归删除长通道与快速删除收口；删除 `open_sftp_raw` 与 `path_shell.rs`。
+6. 文件夹上传、粘贴、递归删除长通道与快速删除收口；删除 `open_sftp_raw` 与 `path_shell.rs`；
+   给 `open_sftp` / `with_shared_sftp` 加上同步专用的 `SyncSftpAccess` 令牌参数，编译通过即
+   证明会话文件功能里已没有残留的 SFTP 调用。
 7. 手工矩阵验证；如吞吐不达标再评估并行分片（不进 v1）。
 
 ## 已定决策（评审时可推翻）
@@ -356,6 +444,11 @@ sidecar 窗口；两阶段模式只服务罕见的未知大小 provider。
 - 多选文件 v1 逐文件上传；批量归档优化延后。
 - `rename` 目标已存在即拒绝，保持与 OpenSSH SFTP 一致。
 - 上传对符号链接“写穿”目标，`readlink -f` 不可用时替换链接。
-- MCP 删除保留受保护路径闸门，并额外拒绝 `/`。
+- MCP 删除保留受保护路径闸门；所有删除路径在共用入口去掉尾 `/` 并拒绝 `/`。
+- 会话文件功能零 SFTP 协议调用，`SshManager` 的 SFTP 入口要求同步专用令牌，由编译器把关。
+- `sftp_*` 命令名 / 工具名 / 事件名保留（对外契约），只替换实现。
 - 同步 SFTP 存储与 `russh-sftp` 依赖保留不动。
-- 含换行符的路径在 shell 文件操作层明确报错（列表仍可展示）。
+- 不限制路径字符：常驻 shell 用 `shell_escape`（可跨行），独占通道用八进制编码 + 单行脚本，
+  与登录 shell 种类无关。
+- `rename` 不跨文件系统；跨设备的剪切由调用方改走独占长通道。
+- 上传 sidecar 以 `umask 077` 创建，提交前还原权限。

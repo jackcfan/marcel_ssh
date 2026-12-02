@@ -7,8 +7,10 @@ mod totp;
 
 mod client;
 mod manager;
-pub(crate) mod path_shell;
 mod session;
+pub(crate) mod shell_fs;
+pub(crate) mod shell_script;
+pub(crate) mod shell_transfer;
 // `session_unusable` 被跨设备同步的 SFTP 存储适配器复用（判断「会话本身坏了」只有这一份依据）。
 pub(crate) mod sftp_shared;
 #[cfg(test)]

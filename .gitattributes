@@ -1,3 +1,6 @@
 # 批处理脚本必须保持 CRLF：cmd.exe 遇到 LF 行尾会把 REM 注释和路径当成命令执行，
 # 不管 core.autocrlf 怎么设，checkout 出来都是 CRLF。
 *.cmd text eol=crlf
+# shell 脚本（含 shell_fs/init.sh，以 include_str! 原样写给远端 sh）必须以 LF 检出：
+# CRLF 会让 `then\r`、`out=$(...)\r` 整份失效，而 Windows 上 core.autocrlf=true 默认会转 CRLF。
+*.sh text eol=lf

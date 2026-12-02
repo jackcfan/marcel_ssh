@@ -23,6 +23,7 @@ use crate::error::AppError;
 
 pub mod memory;
 pub mod sftp;
+pub mod sftp_access;
 pub mod webdav;
 
 #[cfg(test)]
@@ -30,6 +31,7 @@ pub(crate) mod contract_tests;
 
 pub use memory::MemoryStorage;
 pub use sftp::{SavedConnectionConnector, SftpConnector, SftpStorage};
+pub use sftp_access::SyncSftpAccess;
 pub use webdav::WebDavStorage;
 
 /// 同步根目录的默认名字（在用户选的位置下面再建一层，免得和别的文件混在一起）。

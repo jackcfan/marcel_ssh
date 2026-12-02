@@ -2,26 +2,25 @@
 //!
 //! 分页 / 字节预算 / 匹配替换 / 展示元数据等**纯逻辑**与「文件从哪来」无关；
 //! 真正的 IO 只有三件事（整读 / 整写 / 列目录），全部收在 [`FileBackend`] 后面。
-//! 当前实现是 [`SftpBackend`]（经 SSH 会话的 SFTP 子系统，binary-safe）；
+//! 当前实现是 [`ShellBackend`]（元数据走常驻 `sh`，正文走独占 exec 通道，binary-safe）；
 //! 本机文件工具实现同一个 trait 即可复用这里的全部纯逻辑。
 
 use async_trait::async_trait;
-use russh_sftp::protocol::OpenFlags;
 use serde_json::json;
-use tokio::io::AsyncWriteExt;
 
 use crate::agent::risk::Disposition;
 use crate::agent::tools::{truncate_output, AgentTool, ToolContext, ToolOutput};
 use crate::error::AppError;
+use crate::ssh::shell_fs::{self, ShellEntry, ShellFsError};
+use crate::ssh::shell_transfer::{self, ReadAllError};
 
 pub(crate) const MAX_READ_BYTES: usize = 16_000;
 pub(crate) const MAX_LIST_BYTES: usize = 8_000;
 pub(crate) const MAX_FILE_WRITE_BYTES: usize = 1_000_000;
 /// 单次整读的文件上限（`read_file` / `edit_file` / 审批预览共用）。
 ///
-/// 依据：`SftpSession::read` 在 russh-sftp 2.3.0 里就是 `open` + `read_to_end`
-/// （src/client/session.rs），整个文件一次性进内存；人类编辑器路径
-/// （`commands::sftp::sftp_read_file`）的 `MAX_EDITOR_FILE_SIZE` 同样是 2 MiB，
+/// 依据：`shell_transfer::read_all` 先把整个文件读进内存再交给调用方；人类编辑器
+/// 路径（`commands::sftp::sftp_read_file`）的 `MAX_EDITOR_FILE_SIZE` 同样是 2 MiB，
 /// 这里取同值，免得同一个文件在两套路径上得到互相矛盾的结论。
 /// 超限**不截断**而是直接失败并指路 bash —— 静默截断会让模型以为读全了。
 pub(crate) const MAX_READ_FILE_BYTES: u64 = 2 * 1024 * 1024;
@@ -67,10 +66,18 @@ pub(crate) enum DirectorySortBy {
     Type,
 }
 
-// ───────────────────── Shared SFTP helpers ─────────────────────
+// ───────────────────── Shared helpers ─────────────────────
 
 fn format_size_mb(bytes: u64) -> String {
     format!("{:.1} MB", bytes as f64 / 1_048_576.0)
+}
+
+/// 取 `AppError` 里的用户文案（不想要 `SSH error: ` 之类前缀），供工具层拼给模型。
+pub(crate) fn error_text(error: AppError) -> String {
+    match error {
+        AppError::Ssh(message) | AppError::Agent(message) => message,
+        other => other.to_string(),
+    }
 }
 
 /// 超限则返回给模型的失败文案（`None` = 可以整读）。
@@ -87,16 +94,6 @@ pub(crate) fn read_size_limit_error(path: &str, size: u64) -> Option<String> {
             path
         )
     })
-}
-
-/// sidecar 临时路径要求路径里必须有 `/`；裸相对文件名（`notes.txt`）补成 `./notes.txt`。
-/// 两者对 SFTP 服务端解析到同一位置，只是为了能算出同目录的临时文件名。
-pub(crate) fn with_dot_slash(path: &str) -> String {
-    if path.contains('/') {
-        path.to_string()
-    } else {
-        format!("./{}", path)
-    }
 }
 
 // ───────────────────── File access backend ─────────────────────
@@ -130,7 +127,7 @@ pub(crate) struct RawEntry {
     pub(crate) mode: u32,
 }
 
-/// 文件访问后端：远端 SFTP 与本机文件系统共用的最小接口。
+/// 文件访问后端：远端 shell 与本机文件系统共用的最小接口。
 ///
 /// 只有这三个方法——分页 / 字节预算 / 匹配替换 / 展示元数据全在后端之上的
 /// 纯逻辑里，后端之间不得有行为分歧（错误文案即面向模型的输出）。
@@ -144,124 +141,91 @@ pub(crate) trait FileBackend: Send + Sync {
     async fn list(&self, path: &str) -> Result<Vec<RawEntry>, String>;
 }
 
-/// 远端后端：经 SSH 会话的 SFTP 子系统读写。
-pub(crate) struct SftpBackend<'a> {
+/// `ShellEntry` → 目录条目类型。
+///
+/// 符号链接优先：旧的 lstat 口径下「指向目录的链接」也不是目录，列表里一直按
+/// symlink 展示；`ShellEntry` 的 `is_dir` 跟随链接（见 shell_fs 协议层），所以这里
+/// 必须先看 `is_symlink`，否则链接目录会被误报成 directory。
+fn entry_kind(entry: &ShellEntry) -> EntryKind {
+    if entry.is_symlink {
+        EntryKind::Symlink
+    } else if entry.is_dir {
+        EntryKind::Dir
+    } else {
+        EntryKind::File
+    }
+}
+
+/// 远端后端：元数据走常驻文件管理 `sh`，正文走独占 exec 通道。
+pub(crate) struct ShellBackend<'a> {
     ssh: &'a crate::ssh::connection::SshManager,
     session_id: &'a str,
 }
 
-impl<'a> SftpBackend<'a> {
+impl<'a> ShellBackend<'a> {
     pub(crate) fn new(ssh: &'a crate::ssh::connection::SshManager, session_id: &'a str) -> Self {
         Self { ssh, session_id }
     }
 }
 
 #[async_trait]
-impl FileBackend for SftpBackend<'_> {
+impl FileBackend for ShellBackend<'_> {
     /// 读取远端文件全文。
     ///
-    /// 读之前先用 `metadata` 预检大小：`SftpSession::read` 是 `open` + `read_to_end`，
-    /// 整个文件进内存，移动端拿到超大文件会被 LMK 杀掉。
+    /// `read_all` 会先 stat 做目录 / 体积准入，再整块读进内存：移动端拿到超大
+    /// 文件会被 LMK 杀掉，所以超限必须在开通道之前拒绝。
     async fn read(&self, path: &str) -> Result<Vec<u8>, String> {
-        let sftp = self
-            .ssh
-            .open_sftp(self.session_id)
-            .await
-            .map_err(|e| format!("SFTP unavailable: {}", e))?;
-        let metadata = sftp
-            .metadata(path)
-            .await
-            .map_err(|e| format!("SFTP stat failed: {}", e))?;
-        if let Some(err) = read_size_limit_error(path, metadata.len()) {
-            return Err(err);
+        match shell_transfer::read_all(self.ssh, self.session_id, path, MAX_READ_FILE_BYTES).await {
+            Ok((bytes, _stat)) => Ok(bytes),
+            // 超限用既有原文案（提示模型改用 bash 分段读）；`TooLarge` 只在
+            // stat.size > MAX 时产生，`read_size_limit_error` 必然返回 Some。
+            Err(ReadAllError::TooLarge(size)) => Err(read_size_limit_error(path, size)
+                .unwrap_or_else(|| format!("remote read failed: {} is {} bytes", path, size))),
+            Err(ReadAllError::IsDir) => Err(format!(
+                "remote read failed: {} 是目录，无法按文件读取",
+                path
+            )),
+            Err(ReadAllError::Other(error)) => {
+                Err(format!("remote read failed: {}", error_text(error)))
+            }
         }
-        let data = sftp
-            .read(path)
-            .await
-            .map_err(|e| format!("SFTP read failed: {}", e))?;
-        // 兜底：stat 与 read 之间文件可能被追加，服务端报的大小也可能失真
-        if let Some(err) = read_size_limit_error(path, data.len() as u64) {
-            return Err(err);
-        }
-        Ok(data)
     }
 
-    /// 写入远端文件：先写同目录 sidecar，再原子提交（rename）到目标。
+    /// 写入远端文件：`write_all` 内部先写同目录 sidecar，再原子提交（rename）到目标。
     ///
-    /// 之前这里是 `CREATE | TRUNCATE | WRITE` 直开目标文件：写出错 / 超时 / 任务被取消时
-    /// 远端原文件已被截断成半成品，无法恢复。人类编辑器
-    /// （`commands::sftp::sftp_write_file`）与上传走的都是 sidecar + rename，
-    /// 这里复用同一对共享实现（`remote_sidecar_path` / `commit_remote_temp_file`）。
-    /// 取舍：目标若是符号链接，会被整体替换成普通文件（与人类编辑器路径行为一致）。
+    /// `replace=true`：编辑器 / Agent 的语义都是「整份替换」；符号链接目标由远端
+    /// wrapper 用 `readlink -f` 解析后写穿，而不是用普通文件把链接替换掉。
     async fn write(&self, path: &str, bytes: &[u8]) -> Result<(), String> {
-        let sftp = self
-            .ssh
-            .open_sftp(self.session_id)
+        shell_transfer::write_all(self.ssh, self.session_id, path, bytes, true)
             .await
-            .map_err(|e| format!("SFTP unavailable: {}", e))?;
-        let target = with_dot_slash(path);
-        let temp_path = crate::commands::sftp::remote_sidecar_path(&target, "edit")
-            .map_err(|e| format!("temp path failed: {}", e))?;
-        let mut file = sftp
-            .open_with_flags(
-                &temp_path,
-                OpenFlags::CREATE | OpenFlags::TRUNCATE | OpenFlags::WRITE,
-            )
-            .await
-            .map_err(|e| format!("open failed: {}", e))?;
-        if let Err(e) = file.write_all(bytes).await {
-            drop(file);
-            let _ = sftp.remove_file(&temp_path).await;
-            return Err(format!("write failed: {}", e));
-        }
-        if let Err(e) = file.flush().await {
-            drop(file);
-            let _ = sftp.remove_file(&temp_path).await;
-            return Err(format!("flush failed: {}", e));
-        }
-        drop(file);
-        if let Err(e) =
-            crate::commands::sftp::commit_remote_temp_file(&sftp, &temp_path, &target, true).await
-        {
-            // commit 内部多数分支已清理临时文件，这里兜底（含 rename 失败那条）
-            let _ = sftp.remove_file(&temp_path).await;
-            return Err(format!("commit failed: {}", e));
-        }
-        Ok(())
+            .map_err(|e| format!("remote write failed: {}", error_text(e)))
     }
 
     async fn list(&self, path: &str) -> Result<Vec<RawEntry>, String> {
-        let sftp = self
-            .ssh
-            .open_sftp(self.session_id)
+        let entries = shell_fs::list(self.ssh, self.session_id, path)
             .await
-            .map_err(|e| format!("SFTP unavailable: {}", e))?;
-        let mut dir = sftp
-            .read_dir(path)
-            .await
-            .map_err(|e| format!("SFTP list failed: {}", e))?;
-
-        let mut entries = Vec::new();
-        while let Some(entry) = dir.next() {
-            let metadata = entry.metadata();
-            let name = entry.file_name();
-            let size = metadata.len();
-            let mode = metadata.permissions.unwrap_or(0);
-            let kind = if metadata.is_dir() {
-                EntryKind::Dir
-            } else if metadata.is_symlink() {
-                EntryKind::Symlink
-            } else {
-                EntryKind::File
-            };
-            entries.push(RawEntry {
-                name,
-                kind,
-                size,
-                mode,
-            });
-        }
-        Ok(entries)
+            .map_err(|error| match error {
+                // 「连文件管理 shell 都起不来」与单次路径失败分开报：换路径也救不了。
+                ShellFsError::Unavailable(detail) => {
+                    format!("remote file access unavailable: {}", detail)
+                }
+                other => format!(
+                    "remote list failed: {}",
+                    error_text(other.into_app("列出目录", path))
+                ),
+            })?;
+        Ok(entries
+            .into_iter()
+            .map(|entry| {
+                let kind = entry_kind(&entry);
+                RawEntry {
+                    name: entry.name,
+                    kind,
+                    size: entry.size,
+                    mode: entry.mode,
+                }
+            })
+            .collect())
     }
 }
 
@@ -612,7 +576,7 @@ pub(crate) async fn preview_edit_for_approval(
         message: e,
     })?;
 
-    let current_bytes = SftpBackend::new(ssh, session_id)
+    let current_bytes = ShellBackend::new(ssh, session_id)
         .read(&edit.path)
         .await
         .map_err(|e| EditPreviewError {
@@ -741,7 +705,7 @@ pub(crate) async fn preview_write_for_approval(
         });
     }
 
-    let before = match SftpBackend::new(ssh, session_id).read(&path).await {
+    let before = match ShellBackend::new(ssh, session_id).read(&path).await {
         Ok(bytes) => String::from_utf8(bytes).unwrap_or_default(),
         Err(_) => String::new(),
     };
@@ -818,7 +782,10 @@ impl AgentTool for ReadFileTool {
             .and_then(|v| v.as_bool())
             .unwrap_or(true);
 
-        let bytes = match SftpBackend::new(&ctx.ssh, &ctx.session_id).read(path).await {
+        let bytes = match ShellBackend::new(&ctx.ssh, &ctx.session_id)
+            .read(path)
+            .await
+        {
             Ok(data) => data,
             Err(e) => {
                 return Ok(ToolOutput::fail(format!("read {}", path), e));
@@ -869,7 +836,7 @@ impl AgentTool for WriteFileTool {
     }
 
     fn description(&self) -> &str {
-        "Write UTF-8 text to a file on the remote server via SFTP, creating or \
+        "Write UTF-8 text to a file on the remote server, creating or \
          overwriting it. Maximum size: 1 MB per call; split larger writes. \
          Prefer absolute paths. Pass plain text content (not base64-encoded)."
     }
@@ -927,7 +894,7 @@ impl AgentTool for WriteFileTool {
         }
 
         let bytes = content.as_bytes();
-        match SftpBackend::new(&ctx.ssh, &ctx.session_id)
+        match ShellBackend::new(&ctx.ssh, &ctx.session_id)
             .write(path, bytes)
             .await
         {
@@ -1002,7 +969,7 @@ impl AgentTool for EditFileTool {
             Err(e) => return Ok(ToolOutput::fail("edit_file", e)),
         };
 
-        let current_bytes = match SftpBackend::new(&ctx.ssh, &ctx.session_id)
+        let current_bytes = match ShellBackend::new(&ctx.ssh, &ctx.session_id)
             .read(&edit.path)
             .await
         {
@@ -1044,7 +1011,7 @@ impl AgentTool for EditFileTool {
             occurrences,
         );
 
-        match SftpBackend::new(&ctx.ssh, &ctx.session_id)
+        match ShellBackend::new(&ctx.ssh, &ctx.session_id)
             .write(&edit.path, updated.as_bytes())
             .await
         {
@@ -1130,7 +1097,10 @@ impl AgentTool for ListDirectoryTool {
             .clamp(1, MAX_LIST_LIMIT as u64) as usize;
         let sort_by = parse_directory_sort_by(params.get("sort_by").and_then(|v| v.as_str()));
 
-        match SftpBackend::new(&ctx.ssh, &ctx.session_id).list(path).await {
+        match ShellBackend::new(&ctx.ssh, &ctx.session_id)
+            .list(path)
+            .await
+        {
             Ok(entries) => {
                 let entries: Vec<DirectoryEntryView> =
                     entries.into_iter().map(entry_view).collect();
@@ -1677,40 +1647,39 @@ mod tests {
         assert!(err.contains("head -n 200"), "{}", err);
     }
 
-    // ── sidecar 路径 ──
+    // ── 目录条目类型映射 ──
 
-    #[test]
-    fn sidecar_path_stays_next_to_target() {
-        // 与人类编辑器同款：临时文件与目标同目录，rename 才是同文件系统的原子替换
-        let sidecar = crate::commands::sftp::remote_sidecar_path("./notes.txt", "edit").unwrap();
-        assert!(
-            sidecar.starts_with("./.notes.txt.marcel-edit-"),
-            "{}",
-            sidecar
-        );
-
-        let abs =
-            crate::commands::sftp::remote_sidecar_path("/etc/ssh/sshd_config", "edit").unwrap();
-        assert!(
-            abs.starts_with("/etc/ssh/.sshd_config.marcel-edit-"),
-            "{}",
-            abs
-        );
-
-        // 裸相对名（无 '/'）算不出 sidecar → 调用点先用 with_dot_slash 补上
-        assert!(crate::commands::sftp::remote_sidecar_path("notes.txt", "edit").is_err());
-        assert!(
-            crate::commands::sftp::remote_sidecar_path(&with_dot_slash("notes.txt"), "edit")
-                .is_ok()
-        );
+    fn shell_entry(is_dir: bool, is_file: bool, is_symlink: bool) -> ShellEntry {
+        ShellEntry {
+            name: "entry".to_string(),
+            is_dir,
+            is_file,
+            is_symlink,
+            size: 0,
+            mode: 0o100644,
+            mtime: 0,
+        }
     }
 
     #[test]
-    fn with_dot_slash_normalizes_relative_names() {
-        assert_eq!(with_dot_slash("notes.txt"), "./notes.txt");
-        assert_eq!(with_dot_slash("./notes.txt"), "./notes.txt");
-        assert_eq!(with_dot_slash("/etc/foo"), "/etc/foo");
-        assert_eq!(with_dot_slash("sub/foo.txt"), "sub/foo.txt");
+    fn list_kind_prefers_symlink() {
+        // 指向目录的链接：shell_fs 的 is_dir 跟随链接为 true，但列表必须按旧 lstat
+        // 口径报 symlink，否则模型会把它当普通目录递归进去。
+        assert_eq!(
+            entry_kind(&shell_entry(true, false, true)),
+            EntryKind::Symlink
+        );
+        // 普通目录 / 普通文件。
+        assert_eq!(entry_kind(&shell_entry(true, false, false)), EntryKind::Dir);
+        assert_eq!(
+            entry_kind(&shell_entry(false, true, false)),
+            EntryKind::File
+        );
+        // 悬空链接：is_dir / is_file 都是 false，仍按 symlink 报。
+        assert_eq!(
+            entry_kind(&shell_entry(false, false, true)),
+            EntryKind::Symlink
+        );
     }
 
     // ── CRLF / LF 匹配 ──

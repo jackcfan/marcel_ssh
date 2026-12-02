@@ -1,6 +1,16 @@
 //! 元数据 SFTP 会话的复用（`SshManager::with_shared_sftp` 的底座）。
 //!
-//! ## 为什么
+//! ## 现状：同步专用
+//!
+//! 会话侧的远端文件功能（文件管理器、Agent 文件工具、MCP `sftp_*` 工具）已经整体去
+//! SFTP 化：元数据走每条连接一个常驻 shell（`ssh::shell_fs`），正文走独占 exec 通道
+//! （`ssh::shell_transfer`）。本模块现在只服务**同步存储适配器**——它连的是用户自选的
+//! 另一台同步服务器，与当前会话是否被 chroot / 限制无关，继续用 SFTP 最直接。
+//!
+//! `SshManager::open_sftp` / `with_shared_sftp` 因此要求 `crate::sync::storage::SyncSftpAccess`
+//! 令牌（见该类型的文档）：同步之外的代码造不出令牌，新写的 SFTP 调用编译不过。
+//!
+//! ## 为什么（最初的动机，同步场景同样成立）
 //!
 //! 文件管理器每一次导航（`list_dir`、树展开、`mkdir`、`rename`、删除、`stat`）
 //! 过去都要**现开一条 SFTP 通道**：开通道 → 请求 `sftp` 子系统 → SFTP `init`，三个

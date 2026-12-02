@@ -18,6 +18,7 @@ use crate::ssh::auth::{AuthMethod, OtpCredential};
 use crate::ssh::key_material;
 use crate::ssh::key_store;
 use crate::ssh::known_hosts::{KnownHostsStore, VerifyOutcome};
+use crate::sync::storage::SyncSftpAccess;
 
 use super::client::Client;
 use super::session::{self, SessionCommand, SshConnection};
@@ -378,7 +379,7 @@ impl SshManager {
             handle: shared_handle.clone(),
             jump_handle,
             sftp_meta: SharedSlot::new(),
-            path_shell: SharedSlot::new(),
+            shell_fs: SharedSlot::new(),
         });
 
         self.connections
@@ -657,12 +658,9 @@ impl SshManager {
                             OtpCredential::Seed { seed } => {
                                 let now = std::time::SystemTime::now()
                                     .duration_since(std::time::UNIX_EPOCH)
-                                    .map_err(|_| {
-                                        AppError::Ssh("系统时间早于 Unix 纪元".into())
-                                    })?
+                                    .map_err(|_| AppError::Ssh("系统时间早于 Unix 纪元".into()))?
                                     .as_secs();
-                                crate::ssh::totp::totp_code(seed, now)
-                                    .map_err(AppError::Ssh)?
+                                crate::ssh::totp::totp_code(seed, now).map_err(AppError::Ssh)?
                             }
                             OtpCredential::Code { code } => code.clone(),
                         };
@@ -1034,11 +1032,12 @@ impl SshManager {
     /// Open an SFTP session on a dedicated subsystem channel.
     /// Returns a `SftpSession` that can be used for file operations.
     ///
-    /// 独占一条通道：上传 / 下载 / 读写文件正文用它，互不挤占。短小的元数据操作
-    /// （列目录、建目录、重命名、删除、取 mtime）走 [`Self::with_shared_sftp`]，
-    /// 复用同一条连接上的一条会话。
+    /// 独占一条通道。**只剩同步存储适配器在用**：会话侧文件功能已全部改走 shell
+    /// （`shell_fs` 做元数据、`shell_transfer` 做正文），这里的 [`SyncSftpAccess`]
+    /// 令牌就是编译期闸门——同步模块之外的代码造不出令牌，写不出新的 SFTP 调用。
     pub async fn open_sftp(
         &self,
+        _: &SyncSftpAccess,
         session_id: &str,
     ) -> Result<russh_sftp::client::SftpSession, AppError> {
         let conn = {
@@ -1049,24 +1048,10 @@ impl SshManager {
         open_sftp_on(&conn.handle).await
     }
 
-    /// 打开一条**独占通道**的裸 SFTP 会话（`RawSftpSession`），并完成协议
-    /// 初始化与 `limits@openssh.com` 协商。下载预取用它按 offset 并发发 READ
-    /// （高层 `fs::File` 的读是串行的，一个 RTT 一个块）；返回会话与协商出的
-    /// 单请求读块上限（无 limits 扩展时按 `fs::File` 同口径退回
-    /// `max_packet_len - 9`）。正文传输专用，不占元数据共享会话。
-    pub async fn open_sftp_raw(
-        &self,
-        session_id: &str,
-    ) -> Result<(russh_sftp::client::RawSftpSession, u32), AppError> {
-        let conn = {
-            let guard = self.connections.read().await;
-            guard.get(session_id).cloned()
-        };
-        let conn = conn.ok_or_else(|| AppError::Ssh(format!("会话不存在: {}", session_id)))?;
-        open_sftp_raw_on(&conn.handle).await
-    }
-
     /// 在这条连接的**共享元数据 SFTP 会话**上执行一次短操作（见 `sftp_shared`）。
+    ///
+    /// 同步专用：会话侧的短操作走 `shell_fs` 的常驻 shell，不再使用共享 SFTP 会话。
+    /// [`SyncSftpAccess`] 令牌把这条限制交给编译器把关。
     ///
     /// - 外层 `Err` = 拿不到会话（连接不存在、开通道 / 握手失败）；
     /// - 内层 `Err` = 会话上的操作本身失败，由调用方按各自文案翻成 `AppError`。
@@ -1076,6 +1061,7 @@ impl SshManager {
     /// `op` 可能被调用两次，所以要能重入：把需要的数据在闭包里 clone。
     pub async fn with_shared_sftp<T, F, Fut>(
         &self,
+        _: &SyncSftpAccess,
         session_id: &str,
         mut op: F,
     ) -> Result<Result<T, russh_sftp::client::error::Error>, AppError>
@@ -1143,52 +1129,6 @@ async fn open_sftp_on(
     russh_sftp::client::SftpSession::new(channel.into_stream())
         .await
         .map_err(|e| AppError::Ssh(format!("初始化 SFTP 会话失败: {}", e)))
-}
-
-/// 与 [`open_sftp_on`] 同一条路，但构建裸会话并单独协商读块上限
-/// （`SftpSession::new_with_config` 的启动序列逐句对齐，见其源码）。
-async fn open_sftp_raw_on(
-    handle: &TokioMutex<client::Handle<Client>>,
-) -> Result<(russh_sftp::client::RawSftpSession, u32), AppError> {
-    let channel = handle
-        .lock()
-        .await
-        .channel_open_session()
-        .await
-        .map_err(|e| AppError::Ssh(format!("打开 SFTP 通道失败: {}", e)))?;
-
-    channel
-        .request_subsystem(true, "sftp")
-        .await
-        .map_err(|e| AppError::Ssh(format!("请求 SFTP 子系统失败: {}", e)))?;
-
-    let mut raw = russh_sftp::client::RawSftpSession::new(channel.into_stream());
-    let version = raw
-        .init()
-        .await
-        .map_err(|e| AppError::Ssh(format!("初始化 SFTP 会话失败: {}", e)))?;
-    // fs::File 的读块口径：limits@openssh.com 的 read_len，否则 max_packet_len-9
-    // （russh-sftp Config 默认 262144）。
-    let mut max_read_len = 262144u64 - 9;
-    if version
-        .extensions
-        .get("limits@openssh.com")
-        .is_some_and(|v| v == "1")
-    {
-        match raw.limits().await {
-            Ok(server_limits) => {
-                if server_limits.max_read_len > 0 {
-                    max_read_len = server_limits.max_read_len;
-                }
-                raw.set_limits(russh_sftp::client::rawsession::Limits::from(server_limits));
-            }
-            Err(e) => {
-                // 协商失败只是拿不到服务器上限：按保守口径继续。
-                log::warn!("SFTP limits 协商失败，读块按默认上限: {}", e);
-            }
-        }
-    }
-    Ok((raw, (max_read_len as u32).min(128 * 1024)))
 }
 
 /// 给刚创建的共享会话挂上空闲回收：闲置够久就释放服务器上的 `sftp-server` 进程
@@ -1522,7 +1462,7 @@ impl SshManager {
             handle: Arc::new(TokioMutex::new(client)),
             jump_handle: None,
             sftp_meta: SharedSlot::new(),
-            path_shell: SharedSlot::new(),
+            shell_fs: SharedSlot::new(),
         });
         self.connections
             .write()
@@ -1596,7 +1536,7 @@ impl SshManager {
                 handle: Arc::new(TokioMutex::new(handle)),
                 jump_handle: None,
                 sftp_meta: SharedSlot::new(),
-                path_shell: SharedSlot::new(),
+                shell_fs: SharedSlot::new(),
             }),
         );
     }
@@ -1718,7 +1658,7 @@ impl SshManager {
                 handle: Arc::new(TokioMutex::new(handle)),
                 jump_handle: None,
                 sftp_meta: SharedSlot::new(),
-                path_shell: SharedSlot::new(),
+                shell_fs: SharedSlot::new(),
             }),
         );
     }
@@ -1908,7 +1848,7 @@ mod shared_sftp_tests {
                 handle: Arc::new(TokioMutex::new(handle)),
                 jump_handle: None,
                 sftp_meta: SharedSlot::new(),
-                path_shell: SharedSlot::new(),
+                shell_fs: SharedSlot::new(),
             }),
         );
     }
@@ -1931,7 +1871,7 @@ mod shared_sftp_tests {
         manager: &SshManager,
     ) -> Result<Vec<String>, russh_sftp::client::error::Error> {
         manager
-            .with_shared_sftp("s1", |sftp| async move {
+            .with_shared_sftp(&SyncSftpAccess::for_tests(), "s1", |sftp| async move {
                 let dir = sftp.read_dir("/").await?;
                 Ok(dir.map(|entry| entry.file_name()).collect())
             })
@@ -1959,7 +1899,10 @@ mod shared_sftp_tests {
         );
 
         // 传输走独占通道：每次 open_sftp 仍然是新的一条。
-        let dedicated = manager.open_sftp("s1").await.unwrap();
+        let dedicated = manager
+            .open_sftp(&SyncSftpAccess::for_tests(), "s1")
+            .await
+            .unwrap();
         assert_eq!(sshd.sftp_channels.load(Ordering::SeqCst), 2);
         drop(dedicated);
         assert!(list_root(&manager).await.is_ok());
@@ -1997,7 +1940,9 @@ mod shared_sftp_tests {
     async fn a_server_refusal_is_reported_and_keeps_the_session() {
         let (manager, sshd) = manager_with_sshd().await;
         let refused = manager
-            .with_shared_sftp("s1", |sftp| async move { sftp.metadata("/missing").await })
+            .with_shared_sftp(&SyncSftpAccess::for_tests(), "s1", |sftp| async move {
+                sftp.metadata("/missing").await
+            })
             .await
             .expect("拿得到会话");
         assert!(matches!(
@@ -2016,7 +1961,9 @@ mod shared_sftp_tests {
     async fn an_unknown_session_is_reported_not_created() {
         let (manager, sshd) = manager_with_sshd().await;
         let result = manager
-            .with_shared_sftp("nope", |sftp| async move { sftp.metadata("/").await })
+            .with_shared_sftp(&SyncSftpAccess::for_tests(), "nope", |sftp| async move {
+                sftp.metadata("/").await
+            })
             .await;
         assert!(matches!(result, Err(AppError::Ssh(message)) if message.contains("会话不存在")));
         assert_eq!(sshd.sftp_channels.load(Ordering::SeqCst), 0);
@@ -2100,7 +2047,7 @@ mod shared_sftp_tests {
             let manager = manager.clone();
             async move {
                 manager
-                    .with_shared_sftp("s1", |sftp| {
+                    .with_shared_sftp(&SyncSftpAccess::for_tests(), "s1", |sftp| {
                         let dir = dir.clone();
                         async move {
                             let entries = sftp.read_dir(dir).await?;
@@ -2122,7 +2069,10 @@ mod shared_sftp_tests {
         let mut shared_ms = Vec::new();
         for _ in 0..rounds {
             let started = std::time::Instant::now();
-            let sftp = manager.open_sftp("s1").await.expect("独占会话");
+            let sftp = manager
+                .open_sftp(&SyncSftpAccess::for_tests(), "s1")
+                .await
+                .expect("独占会话");
             let dedicated_names: Vec<String> = sftp
                 .read_dir(dir.clone())
                 .await
@@ -2144,7 +2094,9 @@ mod shared_sftp_tests {
         for _ in 0..rounds {
             let started = std::time::Instant::now();
             let _ = manager
-                .with_shared_sftp("s1", |sftp| async move { sftp.metadata("/").await })
+                .with_shared_sftp(&SyncSftpAccess::for_tests(), "s1", |sftp| async move {
+                    sftp.metadata("/").await
+                })
                 .await
                 .expect("拿得到会话");
             rtt_ms.push(started.elapsed().as_secs_f64() * 1000.0);
@@ -2353,7 +2305,8 @@ mod otp_auth_tests {
     async fn wrong_otp_is_rejected() {
         let mut handle = connect().await;
         assert!(matches!(
-            SshManager::authenticate_keyboard_interactive_otp(&mut handle, "tester", "000000").await,
+            SshManager::authenticate_keyboard_interactive_otp(&mut handle, "tester", "000000")
+                .await,
             Ok(false)
         ));
     }
