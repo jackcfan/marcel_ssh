@@ -8,6 +8,7 @@ import { orderedSessions } from "@/lib/sessionOrder";
 import { DEBUG_SERVER_ID, isDebugConnection, isDebugSession } from "@/lib/debugServer";
 import { useSettingsStore } from "./settingsStore";
 import { useConnectionStore } from "./connectionStore";
+import { useSessionActivityStore } from "./sessionActivityStore";
 import { terminalInstanceManager } from "@/components/terminal/TerminalInstanceManager";
 
 interface SessionState {
@@ -420,6 +421,7 @@ export const useSessionStore = create<SessionState>((set, get) => ({
       throw new Error("临时连接无法自动重连，请去侧边栏重新连接");
     }
 
+    useSessionActivityStore.getState().clearUnread(sessionId);
     set((state) => ({
       sessions: {
         ...state.sessions,
@@ -492,6 +494,7 @@ export const useSessionStore = create<SessionState>((set, get) => ({
         tabOrder: state.tabOrder.filter((id) => id !== sessionId),
       };
     });
+    useSessionActivityStore.getState().clearUnread(sessionId);
     if (isDebugSession(sessionId)) return;
     tauri.forgetRemoteOs(sessionId);
     try {
@@ -502,6 +505,8 @@ export const useSessionStore = create<SessionState>((set, get) => ({
   },
 
   setActiveSession: (sessionId: string | null) => {
+    // 用户已经看到这条会话了，未读黄点立刻恢复绿色。
+    if (sessionId) useSessionActivityStore.getState().clearUnread(sessionId);
     set({ activeSessionId: sessionId });
   },
 
@@ -553,6 +558,11 @@ export const useSessionStore = create<SessionState>((set, get) => ({
     if (!session) return;
 
     const prev = session.status;
+    // 状态离开「已连接」后，旧的「有新输出」提示就失去意义了：断开/错误有自己的
+    // 红/灰点，重连期间也不必再亮黄。
+    if (status !== "connected") {
+      useSessionActivityStore.getState().clearUnread(sessionId);
+    }
     // Side effects outside set(); banner is idempotent via disconnectBannerShown
     if (status === "disconnected" && prev !== "disconnected") {
       const reason = errorMessage?.trim() || "连接已关闭";

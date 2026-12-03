@@ -80,6 +80,8 @@ export interface TerminalInstance {
 
 export type PasteConfirmCallback = (text: string, sessionId: string) => void;
 export type CopyCallback = (terminal: XTerm) => void;
+/** 后台终端收到远端输出。前台可见的终端不通知。 */
+export type OutputActivityCallback = (sessionId: string) => void;
 export type PasteConfirmState = { text: string; sessionId: string } | null;
 export type PasteConfirmListener = (confirm: PasteConfirmState) => void;
 
@@ -112,6 +114,7 @@ class TerminalInstanceManager {
   private instances = new Map<string, TerminalInstance>();
   private copyCallback: CopyCallback | null = null;
   private contextMenuCallback: ((request: TerminalContextMenuRequest) => void) | null = null;
+  private outputActivityCallback: OutputActivityCallback | null = null;
   private pasteConfirm: PasteConfirmState = null;
   private pasteConfirmListeners: PasteConfirmListener[] = [];
   private appearance: TerminalAppearance | null = null;
@@ -125,16 +128,32 @@ class TerminalInstanceManager {
     this.contextMenuCallback = callback;
   }
 
-  /** 唯一粘贴入口：菜单「粘贴」与 `Shift+Insert` 共用。多行仍走确认对话框。 */
+  /**
+   * 后台终端收到远端输出时通知（当前会话的终端不可见）。用于标签栏的未读黄点；
+   * 本地写入（断连横幅等）不经过 deliver，不算新内容。
+   */
+  setOutputActivityCallback(callback: OutputActivityCallback | null) {
+    this.outputActivityCallback = callback;
+  }
+
+  /**
+   * 粘贴一段文本：单行直接发送，含换行则走确认对话框。
+   * 剪贴板粘贴与 `Alt+Insert` 选区粘贴共用，避免两处判定漂移。
+   */
+  async pasteText(sessionId: string, text: string): Promise<void> {
+    if (!text) return;
+    if (text.includes('\n') || text.includes('\r')) {
+      this.setPasteConfirm({ text, sessionId });
+    } else {
+      await sshSendInput(sessionId, text);
+    }
+  }
+
+  /** 剪贴板粘贴入口：菜单「粘贴」与 `Shift+Insert` 共用。 */
   async pasteFromClipboard(sessionId: string): Promise<void> {
     try {
       const text = await readText();
-      if (!text) return;
-      if (text.includes('\n') || text.includes('\r')) {
-        this.setPasteConfirm({ text, sessionId });
-      } else {
-        await sshSendInput(sessionId, text);
-      }
+      await this.pasteText(sessionId, text);
     } catch (err) {
       console.error('Failed to paste from clipboard:', err);
     }
@@ -376,6 +395,24 @@ class TerminalInstanceManager {
         void this.pasteFromClipboard(sessionId);
         return false;
       }
+      // Alt+Insert：把当前选区直接送到远端光标处（多行仍走确认）。
+      // 没有选区时按约定什么都不做，但仍吞掉按键，避免透传给远端。
+      if (
+        event.type === 'keydown' &&
+        event.altKey &&
+        !event.shiftKey &&
+        !event.ctrlKey &&
+        !event.metaKey &&
+        event.key === 'Insert'
+      ) {
+        event.preventDefault();
+        if (terminal.hasSelection()) {
+          void this.pasteText(sessionId, terminal.getSelection()).catch((err) => {
+            console.error('Failed to paste selection:', err);
+          });
+        }
+        return false;
+      }
       if (
         event.type === 'keydown' &&
         event.ctrlKey &&
@@ -470,6 +507,7 @@ class TerminalInstanceManager {
   private deliver(instance: TerminalInstance, text: string) {
     instance.lastActivityAt = Date.now();
     terminalSessionLog.append(instance.id, text);
+    if (!instance.visible) this.outputActivityCallback?.(instance.id);
     const sleep = instance.sleep;
     if (sleep) {
       sleep.pending.push(text);

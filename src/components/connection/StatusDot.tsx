@@ -8,9 +8,12 @@ import './StatusDot.css';
  */
 export default function StatusDot({
   status,
+  unread = false,
   className = '',
 }: {
   status: SessionStatus;
+  /** 后台有新输出：已连接时显示琥珀色；其它状态保持原色。 */
+  unread?: boolean;
   className?: string;
 }) {
   const prev = useRef<SessionStatus>(status);
@@ -20,7 +23,12 @@ export default function StatusDot({
     prev.current = status;
   }
   return (
-    <span className={`status-dot ${className}`} data-status={status} aria-hidden="true">
+    <span
+      className={`status-dot ${className}`}
+      data-status={status}
+      data-unread={unread ? 'true' : undefined}
+      aria-hidden="true"
+    >
       {status === 'connected' && justConnected.current && <span className="status-dot-ring" />}
     </span>
   );

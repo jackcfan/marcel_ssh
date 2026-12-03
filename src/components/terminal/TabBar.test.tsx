@@ -26,6 +26,7 @@ const mocks = vi.hoisted(() => ({
   privacy: false,
   sessions: {} as Record<string, Session>,
   tabOrder: [] as string[],
+  activeSessionId: 's1' as string | null,
   connections: [] as SavedConnection[],
   setActiveSession: vi.fn(),
   moveSession: vi.fn(),
@@ -36,6 +37,7 @@ const mocks = vi.hoisted(() => ({
   connectBastion: vi.fn(),
   hasPassword: vi.fn(),
   onConnected: vi.fn(),
+  disconnect: vi.fn(),
 }));
 
 vi.mock('@/lib/tauri', () => ({ savePassword: mocks.savePassword, savePassphrase: mocks.savePassphrase, saveJumpPassword: mocks.saveJumpPassword, hasPassword: mocks.hasPassword }));
@@ -45,9 +47,9 @@ vi.mock('@/stores/sessionStore', () => ({
     selector({
       sessions: mocks.sessions,
       tabOrder: mocks.tabOrder,
-      activeSessionId: 's1',
+      activeSessionId: mocks.activeSessionId,
       setActiveSession: mocks.setActiveSession,
-      disconnect: vi.fn(),
+      disconnect: mocks.disconnect,
       reconnect: mocks.reconnect,
       moveSession: mocks.moveSession,
       renameSession: mocks.renameSession,
@@ -86,6 +88,7 @@ vi.mock('@/hooks/useConnectWithPassword', () => ({
 vi.mock('@/hooks/usePrivacyMode', () => ({ usePrivacyMode: () => mocks.privacy }));
 
 import TabBar from './TabBar';
+import { useSessionActivityStore } from '@/stores/sessionActivityStore';
 
 const PW_CONN: SavedConnection = {
   id: 'c1',
@@ -139,12 +142,15 @@ beforeEach(() => {
   mocks.privacy = false;
   mocks.sessions = { s1: FAILED_SESSION };
   mocks.tabOrder = ['s1'];
+  mocks.activeSessionId = 's1';
   mocks.connections = [PW_CONN];
+  useSessionActivityStore.setState({ unreadSessionIds: {} });
   mocks.setActiveSession.mockClear();
   mocks.hasPassword.mockResolvedValue(true);
   mocks.connectWithSavedPassword.mockResolvedValue('session-new');
   mocks.reconnect.mockResolvedValue(undefined);
   mocks.savePassword.mockResolvedValue(undefined);
+  mocks.disconnect.mockResolvedValue(undefined);
 });
 
 afterEach(() => {
@@ -345,7 +351,7 @@ describe('标签顺序与悬浮提示', () => {
     expect(tabEl('s1')!.getAttribute('title')).toBeNull();
   });
 
-  it('自定义标题原样显示，不参与同名编号', () => {
+  it('自定义标题原样显示，默认名重名时保持同名', () => {
     mocks.sessions = {
       s1: { ...FAILED_SESSION, title: '迁移机' },
       s2: SECOND_SESSION,
@@ -354,7 +360,66 @@ describe('标签顺序与悬浮提示', () => {
     render();
 
     expect(tabEl('s1')!.querySelector('.truncate')?.textContent).toBe('迁移机');
-    expect(tabEl('s2')!.querySelector('.truncate')?.textContent).toBe('生产机:1');
+    expect(tabEl('s2')!.querySelector('.truncate')?.textContent).toBe('生产机');
+  });
+
+  it('两条同名会话都直接显示连接名，不追加 :序号', () => {
+    mocks.sessions = { s1: CONNECTED_SESSION, s2: { ...SECOND_SESSION, configId: 'c1' } };
+    mocks.tabOrder = ['s1', 's2'];
+    render();
+
+    expect(tabEl('s1')!.querySelector('.truncate')?.textContent).toBe('生产机');
+    expect(tabEl('s2')!.querySelector('.truncate')?.textContent).toBe('生产机');
+  });
+});
+
+describe('后台新输出黄点', () => {
+  it('非当前会话有未读输出时标黄', () => {
+    mocks.sessions = { s1: CONNECTED_SESSION, s2: { ...CONNECTED_SESSION, id: 's2' } };
+    mocks.tabOrder = ['s1', 's2'];
+    mocks.activeSessionId = 's1';
+    useSessionActivityStore.setState({ unreadSessionIds: { s2: true } });
+    render();
+
+    expect(
+      tabEl('s2')!.querySelector('.status-dot')?.getAttribute('data-unread'),
+    ).toBe('true');
+    expect(
+      tabEl('s1')!.querySelector('.status-dot')?.getAttribute('data-unread'),
+    ).toBeNull();
+  });
+
+  it('当前会话即使被标记未读也永远不标黄', () => {
+    mocks.sessions = { s1: CONNECTED_SESSION, s2: { ...CONNECTED_SESSION, id: 's2' } };
+    mocks.tabOrder = ['s1', 's2'];
+    mocks.activeSessionId = 's2';
+    useSessionActivityStore.setState({ unreadSessionIds: { s1: true, s2: true } });
+    render();
+
+    expect(
+      tabEl('s1')!.querySelector('.status-dot')?.getAttribute('data-unread'),
+    ).toBe('true');
+    expect(
+      tabEl('s2')!.querySelector('.status-dot')?.getAttribute('data-unread'),
+    ).toBeNull();
+  });
+});
+
+describe('关闭按钮布局', () => {
+  it('绝对定位，不占标签 flex 宽度', () => {
+    render();
+
+    const close = tabEl('s1')!.querySelector('button[title="关闭会话"]')!;
+    expect(close.className).toContain('absolute');
+    expect(close.className).not.toContain('flex-shrink-0');
+  });
+
+  it('重命名时不渲染关闭按钮', async () => {
+    render();
+
+    await openRenameMenu('s1');
+
+    expect(tabEl('s1')!.querySelector('button[title="关闭会话"]')).toBeNull();
   });
 });
 
@@ -706,6 +771,62 @@ describe('双击复制连接', () => {
   });
 });
 
+describe('鼠标竖向滚轮横向滚动', () => {
+  function scroller() {
+    return document.querySelector<HTMLElement>('[data-tab-scroller]')!;
+  }
+  function stubOverflow(el: HTMLElement, scrollWidth: number, clientWidth: number) {
+    Object.defineProperty(el, 'scrollWidth', { configurable: true, value: scrollWidth });
+    Object.defineProperty(el, 'clientWidth', { configurable: true, value: clientWidth });
+  }
+
+  it('标签溢出时，竖向滚轮转成横向滚动并拦截默认行为', () => {
+    render();
+    const el = scroller();
+    stubOverflow(el, 900, 300);
+    el.scrollLeft = 0;
+    const event = new WheelEvent('wheel', {
+      deltaY: 120,
+      bubbles: true,
+      cancelable: true,
+    });
+
+    expect(el.dispatchEvent(event)).toBe(false);
+    expect(el.scrollLeft).toBe(120);
+  });
+
+  it('标签没溢出时不拦截滚轮', () => {
+    render();
+    const el = scroller();
+    stubOverflow(el, 300, 300);
+    el.scrollLeft = 0;
+    const event = new WheelEvent('wheel', {
+      deltaY: 120,
+      bubbles: true,
+      cancelable: true,
+    });
+
+    expect(el.dispatchEvent(event)).toBe(true);
+    expect(el.scrollLeft).toBe(0);
+  });
+
+  it('触控板的横向滚动交给浏览器原生处理', () => {
+    render();
+    const el = scroller();
+    stubOverflow(el, 900, 300);
+    el.scrollLeft = 0;
+    const event = new WheelEvent('wheel', {
+      deltaX: 120,
+      deltaY: 4,
+      bubbles: true,
+      cancelable: true,
+    });
+
+    expect(el.dispatchEvent(event)).toBe(true);
+    expect(el.scrollLeft).toBe(0);
+  });
+});
+
 describe('标签标题不可选中', () => {
   it('标签禁用文本选择，重命名输入框恢复可选', async () => {
     render();
@@ -714,5 +835,86 @@ describe('标签标题不可选中', () => {
 
     const input = await openRenameMenu('s1');
     expect(input.className).toContain('select-text');
+  });
+});
+
+describe('全部会话下拉', () => {
+  function switcherButton() {
+    return document.querySelector<HTMLButtonElement>('button[title="全部会话"]');
+  }
+  async function click(el: Element) {
+    await act(async () => (el as HTMLElement).click());
+  }
+
+  it('没有会话时整条标签栏（含下拉按钮）不渲染', () => {
+    mocks.sessions = {};
+    mocks.tabOrder = [];
+    render();
+    expect(switcherButton()).toBeNull();
+  });
+
+  it('下拉按钮包在覆盖整条预留区的实色托盘里，悬停不会穿透到标签', () => {
+    render();
+    const tray = switcherButton()!.parentElement!;
+    expect(tray.className).toContain('absolute');
+    expect(tray.className).toContain('inset-y-0');
+    expect(tray.className).toContain('right-0');
+    expect(tray.className).toContain('w-10');
+    expect(tray.className).toContain('bg-surface');
+    expect(tray.className).toContain('z-10');
+  });
+
+  it('标签滚动区隐藏滚动条但保留横向滚动', () => {
+    render();
+    const scroller = document.querySelector('[data-tab-scroller]')!;
+    expect(scroller.className).toContain('overflow-x-auto');
+    expect(scroller.className).toContain('scrollbar-none');
+  });
+
+  it('点按钮展开全部会话，按标签顺序排列', async () => {
+    mocks.sessions = { s1: FAILED_SESSION, s2: { ...SECOND_SESSION, title: '备用机' } };
+    mocks.tabOrder = ['s2', 's1'];
+    render();
+    await click(switcherButton()!);
+    expect(switcherButton()!.getAttribute('aria-expanded')).toBe('true');
+    expect(
+      [...document.querySelectorAll('[data-session-row]')].map((row) => row.textContent),
+    ).toEqual(['备用机', '生产机']);
+  });
+
+  it('点会话切换并收起浮层', async () => {
+    mocks.sessions = { s1: FAILED_SESSION, s2: SECOND_SESSION };
+    mocks.tabOrder = ['s1', 's2'];
+    render();
+    await click(switcherButton()!);
+    await click(document.querySelectorAll('[data-session-row]')[1]);
+    expect(mocks.setActiveSession).toHaveBeenCalledWith('s2');
+    expect(switcherButton()!.getAttribute('aria-expanded')).toBe('false');
+  });
+
+  it('行内关闭按钮断开该会话，浮层保持展开', async () => {
+    mocks.sessions = { s1: FAILED_SESSION, s2: SECOND_SESSION };
+    mocks.tabOrder = ['s1', 's2'];
+    render();
+    await click(switcherButton()!);
+    const row = document.querySelectorAll('[data-session-row]')[1];
+    await click(row.querySelector('button[title="关闭会话"]')!);
+    expect(mocks.disconnect).toHaveBeenCalledWith('s2');
+    expect(mocks.setActiveSession).not.toHaveBeenCalled();
+    expect(switcherButton()!.getAttribute('aria-expanded')).toBe('true');
+  });
+
+  it('切换会话时把对应标签滚进视野', async () => {
+    mocks.sessions = { s1: FAILED_SESSION, s2: SECOND_SESSION };
+    mocks.tabOrder = ['s1', 's2'];
+    mocks.activeSessionId = 's1';
+    render();
+    const spy = vi.fn();
+    tabEl('s2')!.scrollIntoView = spy;
+    mocks.activeSessionId = 's2';
+    await act(async () => {
+      root!.render(<TabBar />);
+    });
+    expect(spy).toHaveBeenCalledWith({ block: 'nearest', inline: 'nearest' });
   });
 });

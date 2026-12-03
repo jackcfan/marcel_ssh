@@ -10,6 +10,13 @@
 .status-dot[data-status='connected'] {
   background-color: var(--color-emerald-500);
 }
+/* 已连接但后台有新输出：黄点提示，切回该会话时由 store 清掉标记恢复绿色。 */
+.status-dot[data-status='connected'][data-unread='true'] {
+  background-color: var(--color-amber-400);
+}
+.status-dot[data-status='connected'][data-unread='true'] .status-dot-ring {
+  background-color: var(--color-amber-400);
+}
 .status-dot[data-status='connecting'] {
   background-color: var(--color-fg-tertiary);
   animation: status-dot-breathe 1.6s var(--ease-standard) infinite;

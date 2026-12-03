@@ -16,6 +16,7 @@ const h = vi.hoisted(() => {
     content = '';
     disposed = false;
     selection = false;
+    selectionText = '';
     buffer = { active: { type: 'normal' as 'normal' | 'alternate', viewportY: 0, baseY: 0 } };
     /** 每次 scrollToLine 的行号，以及调用瞬间已解析的内容（用来断言发生在快照之后、休眠期输出之前）。 */
     scrolls: Array<{ line: number; contentAtCall: string }> = [];
@@ -49,6 +50,9 @@ const h = vi.hoisted(() => {
     }
     hasSelection() {
       return this.selection;
+    }
+    getSelection() {
+      return this.selectionText;
     }
     scrollToLine(line: number) {
       this.scrolls.push({ line, contentAtCall: this.content });
@@ -179,6 +183,7 @@ async function backgroundSession(id: string, content: string) {
 
 beforeEach(() => {
   mgr.destroyAll();
+  mgr.setOutputActivityCallback(null);
   FakeTerminal.all.length = 0;
   h.Inert.clearTextureAtlasCalls = 0;
   h.handlers.clear();
@@ -435,6 +440,36 @@ describe('休眠期间的状态与事件', () => {
   });
 });
 
+describe('后台输出活动', () => {
+  it('后台终端的远端输出触发回调，前台不触发', async () => {
+    const seen: string[] = [];
+    mgr.setOutputActivityCallback((id) => seen.push(id));
+    mgr.create('s1');
+
+    mgr.setVisible('s1', true);
+    emit('s1', 'front\r\n');
+    await settle();
+    expect(seen).toEqual([]);
+
+    mgr.setVisible('s1', false);
+    emit('s1', 'back\r\n');
+    await settle();
+    expect(seen).toEqual(['s1']);
+  });
+
+  it('本地写入（断连横幅）不算新输出', async () => {
+    const seen: string[] = [];
+    mgr.setOutputActivityCallback((id) => seen.push(id));
+    mgr.create('s1');
+    mgr.setVisible('s1', false);
+
+    mgr.writeLocal('s1', 'banner\r\n');
+    await settle();
+
+    expect(seen).toEqual([]);
+  });
+});
+
 describe('定时扫描', () => {
   it('静默够久的后台终端被休眠，前台与刚有输出的不动', async () => {
     const t0 = Date.now();
@@ -558,6 +593,59 @@ describe('右键与粘贴', () => {
     await settle();
     const { sshSendInput } = await import('@/lib/tauri');
     expect(sshSendInput).toHaveBeenCalledWith('keys', 'pwd');
+  });
+
+  it('Alt+Insert 把单行选区直接发送', async () => {
+    mgr.create('alt-single');
+    const term = lastTerm();
+    term.selection = true;
+    term.selectionText = 'cd /var/log';
+    vi.mocked(sshSendInput).mockClear();
+    const event = {
+      type: 'keydown', key: 'Insert', shiftKey: false, ctrlKey: false, altKey: true, metaKey: false,
+      preventDefault: vi.fn(),
+    } as unknown as KeyboardEvent;
+    expect(term.keyHandlers[0](event)).toBe(false);
+    expect(event.preventDefault).toHaveBeenCalled();
+    await settle();
+    expect(sshSendInput).toHaveBeenCalledWith('alt-single', 'cd /var/log');
+  });
+
+  it('Alt+Insert 多行选区进入确认，不直接发送', async () => {
+    mgr.create('alt-multi');
+    const term = lastTerm();
+    term.selection = true;
+    term.selectionText = 'a\nb';
+    const confirm = vi.fn();
+    mgr.onPasteConfirmChange(confirm);
+    vi.mocked(sshSendInput).mockClear();
+    const event = {
+      type: 'keydown', key: 'Insert', shiftKey: false, ctrlKey: false, altKey: true, metaKey: false,
+      preventDefault: vi.fn(),
+    } as unknown as KeyboardEvent;
+    expect(term.keyHandlers[0](event)).toBe(false);
+    expect(event.preventDefault).toHaveBeenCalled();
+    await settle();
+    expect(sshSendInput).not.toHaveBeenCalled();
+    expect(confirm).toHaveBeenLastCalledWith({ text: 'a\nb', sessionId: 'alt-multi' });
+    mgr.setPasteConfirm(null);
+  });
+
+  it('Alt+Insert 无选区时什么都不做，但仍吞掉按键', async () => {
+    mgr.create('alt-empty');
+    const term = lastTerm();
+    const { readText } = await import('@tauri-apps/plugin-clipboard-manager');
+    vi.mocked(readText).mockClear();
+    vi.mocked(sshSendInput).mockClear();
+    const event = {
+      type: 'keydown', key: 'Insert', shiftKey: false, ctrlKey: false, altKey: true, metaKey: false,
+      preventDefault: vi.fn(),
+    } as unknown as KeyboardEvent;
+    expect(term.keyHandlers[0](event)).toBe(false);
+    expect(event.preventDefault).toHaveBeenCalled();
+    await settle();
+    expect(readText).not.toHaveBeenCalled();
+    expect(sshSendInput).not.toHaveBeenCalled();
   });
 
   it('Ctrl+V 不被自定义按键处理拦截，保持 xterm 的 ^V 语义', () => {

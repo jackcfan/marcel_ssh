@@ -913,6 +913,16 @@ html {
   scrollbar-color: var(--color-zinc-700, #3f3f46) transparent;
 }
 
+/* 隐藏滚动条但保留滚动能力（标签栏横向滚动用）：滚轮 / 拖拽自动滚动照常，
+   只是不再在 8px 的顶条里画一条横杠。 */
+.scrollbar-none {
+  scrollbar-width: none;
+}
+
+.scrollbar-none::-webkit-scrollbar {
+  display: none;
+}
+
 /* ── Custom range slider ── */
 
 input[type='range']::-webkit-slider-thumb {

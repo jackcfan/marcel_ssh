@@ -5,6 +5,7 @@ import { BOTTOM_TABS, DEFAULT_TERMINAL_COLORS, type BottomTab } from '@/lib/cons
 import { buildTerminalFontFamily } from '@/lib/terminalFont';
 import { useSettingsStore } from '@/stores/settingsStore';
 import { useSessionStore } from '@/stores/sessionStore';
+import { useSessionActivityStore } from '@/stores/sessionActivityStore';
 import { useViewStore, byMount } from '@/stores/viewStore';
 import QuickCommandPanel from './QuickCommandPanel';
 import ProcessPanel from './ProcessPanel';
@@ -136,10 +137,17 @@ export default function Terminal() {
     terminalInstanceManager.setContextMenuCallback((request) => {
       setContextMenu({ request, logState: terminalSessionLog.getState(request.sessionId) });
     });
+    // 后台终端收到远端输出 → 标签亮黄点。管理器只保证「不可见」；这里再用当前
+    // activeSessionId 兜一次切标签瞬间的竞态，并保证当前会话永远不标未读。
+    terminalInstanceManager.setOutputActivityCallback((sessionId) => {
+      if (useSessionStore.getState().activeSessionId === sessionId) return;
+      useSessionActivityStore.getState().markUnread(sessionId);
+    });
     return () => {
       unsubscribePasteConfirm();
       terminalInstanceManager.setCopyCallback(null);
       terminalInstanceManager.setContextMenuCallback(null);
+      terminalInstanceManager.setOutputActivityCallback(null);
     };
   }, [handleCopy]);
 

@@ -10,6 +10,7 @@ vi.mock('@/components/terminal/TerminalInstanceManager', () => ({
 }));
 
 import { useSessionStore } from '@/stores/sessionStore';
+import { useSessionActivityStore } from '@/stores/sessionActivityStore';
 import { terminalInstanceManager } from '@/components/terminal/TerminalInstanceManager';
 import * as tauri from '@/lib/tauri';
 import type { ConnectionConfig, Session } from '@/lib/types';
@@ -61,6 +62,34 @@ describe('sessionStore', () => {
       activeSessionId: null,
       tabOrder: [],
     });
+    useSessionActivityStore.setState({ unreadSessionIds: {} });
+  });
+
+  it('切到会话时清掉它的未读标记', () => {
+    useSessionActivityStore.getState().markUnread('s1');
+
+    useSessionStore.getState().setActiveSession('s1');
+
+    expect(useSessionActivityStore.getState().unreadSessionIds).toEqual({});
+  });
+
+  it('关闭会话时清掉未读标记', async () => {
+    const session: Session = {
+      id: 's1',
+      connectionId: 'root@example.test:22',
+      status: 'connected',
+      createdAt: '2026-01-01T00:00:00Z',
+    };
+    useSessionStore.setState({
+      sessions: { s1: session },
+      activeSessionId: 's1',
+      tabOrder: ['s1'],
+    });
+    useSessionActivityStore.getState().markUnread('s1');
+
+    await useSessionStore.getState().disconnect('s1');
+
+    expect(useSessionActivityStore.getState().unreadSessionIds).toEqual({});
   });
 
   it('keeps failed quick connection visible with its error message', async () => {

@@ -1,5 +1,6 @@
-import { useRef, useState, type MouseEvent } from 'react';
+import { useEffect, useRef, useState, type MouseEvent } from 'react';
 import { useSessionStore } from '@/stores/sessionStore';
+import { useSessionActivityStore } from '@/stores/sessionActivityStore';
 import { useConnectionStore } from '@/stores/connectionStore';
 import { useTaskStore } from '@/stores/taskStore';
 import { getSessionAgentStatus } from '@/stores/agentStatusSelectors';
@@ -15,15 +16,19 @@ import { recoverConnectionAuth } from '@/lib/connectionAuth';
 import { createConnectFlow } from '@/lib/connectFlow';
 import StatusDot from '@/components/connection/StatusDot';
 import ContextMenu from '@/components/ui/ContextMenu';
-import { RefreshCw, X } from 'lucide-react';
+import { ChevronDown, RefreshCw, X } from 'lucide-react';
 import RemotePlatformBadge from '@/components/connection/RemotePlatformBadge';
 import { orderedSessions } from '@/lib/sessionOrder';
+import SessionSwitcherMenu, {
+  type SessionSwitcherItem,
+} from './SessionSwitcherMenu';
 import type { SavedConnection } from '@/lib/types';
 
 export default function TabBar() {
   const sessions = useSessionStore((s) => s.sessions);
   const tabOrder = useSessionStore((s) => s.tabOrder);
   const activeSessionId = useSessionStore((s) => s.activeSessionId);
+  const unreadSessionIds = useSessionActivityStore((s) => s.unreadSessionIds);
   const setActiveSession = useSessionStore((s) => s.setActiveSession);
   const renameSession = useSessionStore((s) => s.renameSession);
   const moveSession = useSessionStore((s) => s.moveSession);
@@ -62,6 +67,8 @@ export default function TabBar() {
   } | null>(null);
   const [renamingId, setRenamingId] = useState<string | null>(null);
   const [renameDraft, setRenameDraft] = useState('');
+  const [switcherOpen, setSwitcherOpen] = useState(false);
+  const switcherButtonRef = useRef<HTMLButtonElement>(null);
   const renameCancelledRef = useRef(false);
   const renameDoneRef = useRef(false);
 
@@ -109,6 +116,41 @@ export default function TabBar() {
     onReorder: moveSession,
   });
 
+  // 隐藏滚动条后，从下拉 / 快捷键 / 关闭当前标签落到别的标签时，当前标签可能停在
+  // 滚动区外；每次激活都把它拉回视野，否则用户会以为会话不见了。
+  useEffect(() => {
+    const scroller = scrollerRef.current;
+    if (!scroller || !activeSessionId) return;
+    const tab = [...scroller.querySelectorAll<HTMLElement>('[data-tab-id]')].find(
+      (node) => node.dataset.tabId === activeSessionId,
+    );
+    tab?.scrollIntoView?.({ block: 'nearest', inline: 'nearest' });
+  }, [activeSessionId, sessionList.length]);
+
+  // 普通鼠标只有竖向滚轮：标签溢出时把竖向滚动转成横向滚动，
+  // 否则不按 Shift 就看不到后面的标签（滚动条已经被隐藏）。
+  useEffect(() => {
+    const scroller = scrollerRef.current;
+    if (!scroller) return;
+    const onWheel = (e: WheelEvent) => {
+      // 触控板的横向滚动交给浏览器原生处理。
+      if (Math.abs(e.deltaX) > Math.abs(e.deltaY)) return;
+      if (scroller.scrollWidth <= scroller.clientWidth) return;
+      const delta =
+        e.deltaMode === WheelEvent.DOM_DELTA_LINE
+          ? e.deltaY * 16
+          : e.deltaMode === WheelEvent.DOM_DELTA_PAGE
+            ? e.deltaY * scroller.clientWidth
+            : e.deltaY;
+      if (delta === 0) return;
+      // React 的 onWheel 是 passive 的，preventDefault 无效，必须用原生监听。
+      e.preventDefault();
+      scroller.scrollLeft += delta;
+    };
+    scroller.addEventListener('wheel', onWheel, { passive: false });
+    return () => scroller.removeEventListener('wheel', onWheel);
+  }, [sessionList.length]);
+
   if (sessionList.length === 0) {
     return null;
   }
@@ -124,33 +166,9 @@ export default function TabBar() {
     return configId ? connections.find((c) => c.id === configId) : undefined;
   };
 
-  const labelCounts: Record<string, number> = {};
-  for (const s of sessionList) {
-    const l = baseLabelOf(s);
-    labelCounts[l] = (labelCounts[l] || 0) + 1;
-  }
-
-  const dupSeen: Record<string, number> = {};
-  const dupIndex: Record<string, number> = {};
-  sessionList
-    .slice()
-    .sort((a, b) => a.createdAt.localeCompare(b.createdAt))
-    .forEach((s) => {
-      const l = baseLabelOf(s);
-      if (labelCounts[l] > 1) {
-        const idx = dupSeen[l] || 0;
-        dupSeen[l] = idx + 1;
-        dupIndex[s.id] = idx;
-      }
-    });
-
-  /** 标签当前显示名：自定义标题优先，否则是带同名编号的默认名。 */
-  const labelOf = (session: (typeof sessionList)[number]) => {
-    const base = baseLabelOf(session);
-    const defaultLabel =
-      labelCounts[base] > 1 ? `${base}:${dupIndex[session.id]}` : base;
-    return session.title?.trim() || defaultLabel;
-  };
+  /** 标签当前显示名：自定义标题优先，否则直接用连接名。重名不追加 `:序号`。 */
+  const labelOf = (session: (typeof sessionList)[number]) =>
+    session.title?.trim() || baseLabelOf(session);
 
   const commitRename = () => {
     if (renameCancelledRef.current || renameDoneRef.current || !renamingId) return;
@@ -205,6 +223,26 @@ export default function TabBar() {
     runReconnect(sessionId);
   };
 
+  /** 关闭会话：标签上的 × 与「全部会话」浮层里的 × 共用同一条路径。 */
+  const closeSession = (sessionId: string) => {
+    const configId = sessionList.find((s) => s.id === sessionId)?.configId;
+    disconnect(sessionId).then(() => {
+      if (configId) {
+        onDisconnected(configId, sessionId);
+      }
+    });
+  };
+
+  const switcherItems: SessionSwitcherItem[] = sessionList.map((session) => ({
+    id: session.id,
+    label: labelOf(session),
+    searchText: session.connectionId,
+    status: session.status,
+    unread:
+      session.id !== activeSessionId && unreadSessionIds[session.id] === true,
+    active: session.id === activeSessionId,
+  }));
+
   return (
     <>
       {reconnectNotice && (
@@ -226,11 +264,15 @@ export default function TabBar() {
       {/* 顶部条不再用下沉黑底：与 Agent 面板头部同为 surface，靠同一条
           border-b 收口，两栏在顶部连成一条。h-8 与 AgentPanelHeader 同高，
           标签 h-7 居中，底缘对齐。 */}
-      <div
-        ref={scrollerRef}
-        className="flex h-8 items-center bg-surface overflow-x-auto border-b border-edge-subtle px-1"
-      >
-        <div className="flex items-center gap-0.5">
+      <div className="relative flex h-8 items-center bg-surface border-b border-edge-subtle">
+        {/* 标签区仍可横向滚动（滚轮 / 拖拽边缘自动滚动），只把滚动条藏掉；
+            右侧托盘覆盖整条 pr-10 预留区并挡住命中测试，否则鼠标落在按钮边上
+            会悬停到下面滚过去的标签、把它的关闭按钮唤出来。 */}
+        <div
+          ref={scrollerRef}
+          data-tab-scroller
+          className="flex-1 min-w-0 flex items-center gap-0.5 overflow-x-auto scrollbar-none px-1 pr-10"
+        >
           {sessionList.map((session) => {
             const isActive = session.id === activeSessionId;
             const label = labelOf(session);
@@ -282,7 +324,7 @@ export default function TabBar() {
                       : undefined
                 }
                 className={`
-                  group flex h-7 items-center gap-2 px-3 text-body select-none
+                  group relative flex flex-shrink-0 h-7 items-center gap-2 px-3 text-body select-none
                   rounded-lg min-w-0 max-w-[180px]
                   transition-colors
                   ${isDragging ? 'cursor-grabbing' : 'cursor-pointer'}
@@ -294,8 +336,11 @@ export default function TabBar() {
                   }
                 `}
               >
-                {/* Status dot */}
-                <StatusDot status={session.status} />
+                {/* Status dot；后台有新输出时已连接会话显示黄点 */}
+                <StatusDot
+                  status={session.status}
+                  unread={!isActive && unreadSessionIds[session.id] === true}
+                />
                 {/* Label */}
                 {renamingId === session.id ? (
                   <input
@@ -368,31 +413,45 @@ export default function TabBar() {
                   </button>
                 )}
 
-                {/* Close button */}
-                <button
-                  type="button"
-                  onClick={(e) => {
-                    e.stopPropagation();
-                    const configId = session.configId;
-                    const sid = session.id;
-                    disconnect(sid).then(() => {
-                      if (configId) {
-                        onDisconnected(configId, sid);
-                      }
-                    });
-                  }}
-                  className="
-                    opacity-0 group-hover:opacity-100 focus-visible:opacity-100
-                    h-5 w-5 inline-flex items-center justify-center rounded-md hover:bg-state-mid text-fg-tertiary hover:text-fg
-                    transition-opacity flex-shrink-0 pressable focus-ring
-                  "
-                  title="关闭会话"
-                >
-                  <X size={14} strokeWidth={1.5} />
-                </button>
+                {/* Close button：悬浮时覆盖在标签右缘，不占 flex 布局宽度 */}
+                {renamingId !== session.id && (
+                  <button
+                    type="button"
+                    onClick={(e) => {
+                      e.stopPropagation();
+                      closeSession(session.id);
+                    }}
+                    className="
+                      absolute right-0 top-1/2 -translate-y-1/2 z-10
+                      opacity-0 pointer-events-none
+                      group-hover:opacity-100 group-hover:pointer-events-auto
+                      focus-visible:opacity-100 focus-visible:pointer-events-auto
+                      h-4 w-4 inline-flex items-center justify-center rounded-md
+                      hover:bg-state-mid text-fg-tertiary hover:text-fg
+                      transition-opacity pressable focus-ring
+                    "
+                    title="关闭会话"
+                  >
+                    <X size={12} strokeWidth={1.5} />
+                  </button>
+                )}
               </div>
             );
           })}
+        </div>
+        <div className="absolute inset-y-0 right-0 z-10 flex w-10 items-center justify-center bg-surface">
+          <button
+            ref={switcherButtonRef}
+            type="button"
+            onClick={() => setSwitcherOpen((v) => !v)}
+            aria-haspopup="listbox"
+            aria-expanded={switcherOpen}
+            title="全部会话"
+            aria-label="全部会话"
+            className="h-7 w-7 inline-flex items-center justify-center rounded-md text-fg-secondary hover:bg-fill-soft hover:text-fg pressable focus-ring"
+          >
+            <ChevronDown size={14} strokeWidth={1.5} />
+          </button>
         </div>
       </div>
       {contextMenu && (
@@ -419,6 +478,17 @@ export default function TabBar() {
       )}
       {mismatch.Modal}
       {PasswordPromptEl}
+      <SessionSwitcherMenu
+        anchorRef={switcherButtonRef}
+        open={switcherOpen}
+        items={switcherItems}
+        onSelect={(id) => {
+          setActiveSession(id);
+          setSwitcherOpen(false);
+        }}
+        onCloseSession={closeSession}
+        onRequestClose={() => setSwitcherOpen(false)}
+      />
     </>
   );
 }
