@@ -131,6 +131,7 @@ function keyAuthError(code: string, message = '认证失败：用户名或密码
 
 beforeEach(() => {
   vi.clearAllMocks();
+  localStorage.clear();
   mocks.privacy = false;
   mocks.connections = [PW_CONN];
   mocks.loaded = true;
@@ -411,6 +412,30 @@ describe('标签搜索与悬停提示', () => {
     expect(document.body.textContent).toContain('数据库');
   });
 
+  it('按 Esc 清空搜索框且输入框保持焦点', () => {
+    mocks.connections = [
+      { ...PW_CONN, id: 'a', name: '数据库', host: '1.2.3.4' },
+      { ...PW_CONN, id: 'b', name: '缓存', host: '1.2.3.5' },
+    ];
+
+    render();
+    act(() => typeSearch('数据库'));
+    const input = document.querySelector<HTMLInputElement>(
+      'input[placeholder="搜索连接..."]',
+    )!;
+    input.focus();
+
+    act(() => {
+      input.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true }));
+    });
+
+    expect(input.value).toBe('');
+    // 清空后恢复完整列表，且焦点留在框内方便继续输入
+    expect(document.body.textContent).toContain('数据库');
+    expect(document.body.textContent).toContain('缓存');
+    expect(document.activeElement).toBe(input);
+  });
+
   it('空格分割的多个关键字需同时命中', () => {
     mocks.connections = [
       { ...PW_CONN, id: 'a', name: 'nginx-web', host: '10.0.0.1', tags: ['生产'] },
@@ -448,5 +473,87 @@ describe('标签搜索与悬停提示', () => {
     render();
 
     expect(rowTitle('生产机')).not.toContain('标签');
+  });
+});
+
+const GROUPED: SavedConnection[] = [
+  { ...PW_CONN, id: 'g1', name: '生产机', group: '生产' },
+  { ...KEY_CONN, id: 'g2', name: '密钥机', group: '测试' },
+];
+
+describe('展开 / 折叠全部', () => {
+  function headerButtons(): HTMLButtonElement[] {
+    const panel = document.querySelector('[data-region="sessions"]')!;
+    return [
+      ...panel.firstElementChild!.querySelectorAll<HTMLButtonElement>('button'),
+    ];
+  }
+  function button(title: string): HTMLButtonElement {
+    const el = document.querySelector<HTMLButtonElement>(
+      `button[title="${title}"]`,
+    );
+    if (!el) throw new Error(`找不到按钮：${title}`);
+    return el;
+  }
+  function gridClassOf(group: string): string {
+    const block = document.querySelector(`[data-group-block="${group}"]`);
+    if (!block) throw new Error(`找不到分组：${group}`);
+    return block.querySelector('.grid')!.className;
+  }
+
+  it('加号后面依次是「展开全部」「折叠全部」', () => {
+    mocks.connections = GROUPED;
+    render();
+
+    expect(headerButtons().map((b) => b.getAttribute('title'))).toEqual([
+      '新建连接',
+      '展开全部',
+      '折叠全部',
+    ]);
+  });
+
+  it('「折叠全部」折叠所有分组并写回 localStorage，「展开全部」恢复', async () => {
+    mocks.connections = GROUPED;
+    render();
+    expect(gridClassOf('生产')).toContain('grid-rows-[1fr]');
+    expect(gridClassOf('测试')).toContain('grid-rows-[1fr]');
+
+    await act(async () => button('折叠全部').click());
+    expect(gridClassOf('生产')).toContain('grid-rows-[0fr]');
+    expect(gridClassOf('测试')).toContain('grid-rows-[0fr]');
+    expect(
+      new Set(
+        JSON.parse(
+          localStorage.getItem('marcel-collapsed-connection-groups')!,
+        ),
+      ),
+    ).toEqual(new Set(['生产', '测试']));
+
+    await act(async () => button('展开全部').click());
+    expect(gridClassOf('生产')).toContain('grid-rows-[1fr]');
+    expect(
+      JSON.parse(
+        localStorage.getItem('marcel-collapsed-connection-groups')!,
+      ),
+    ).toEqual([]);
+  });
+
+  it('没有分组时两个按钮都禁用', () => {
+    mocks.connections = [];
+    render();
+
+    expect(button('展开全部').disabled).toBe(true);
+    expect(button('折叠全部').disabled).toBe(true);
+  });
+
+  it('没有折叠项时展开禁用；全部折叠后折叠禁用', async () => {
+    mocks.connections = GROUPED;
+    render();
+    expect(button('展开全部').disabled).toBe(true);
+    expect(button('折叠全部').disabled).toBe(false);
+
+    await act(async () => button('折叠全部').click());
+    expect(button('展开全部').disabled).toBe(false);
+    expect(button('折叠全部').disabled).toBe(true);
   });
 });

@@ -26,7 +26,7 @@ import {
   toOrderEntries,
 } from '@/lib/connectionOrder';
 import { isDebugConnection } from '@/lib/debugServer';
-import { ChevronRight } from 'lucide-react';
+import { ChevronRight, ChevronsDownUp, ChevronsUpDown } from 'lucide-react';
 import Modal from '@/components/ui/Modal';
 import ListPanel from '@/components/ui/ListPanel';
 import ContextMenu from '@/components/ui/ContextMenu';
@@ -853,6 +853,24 @@ export default function ConnectionList() {
     });
   }, []);
 
+  // 展开 / 折叠全部。搜索时所有分组强制展开（见 isCollapsed），两个按钮都禁用，
+  // 避免点了看不出任何变化。
+  const hasCollapsedGroup = allGroupNames.some((name) => collapsedGroups.has(name));
+  const allGroupsCollapsed =
+    allGroupNames.length > 0 && allGroupNames.every((name) => collapsedGroups.has(name));
+
+  const expandAllGroups = useCallback(() => {
+    const next = new Set<string>();
+    saveCollapsedGroups(next);
+    setCollapsedGroups(next);
+  }, []);
+
+  const collapseAllGroups = useCallback(() => {
+    const next = new Set(allGroupNames);
+    saveCollapsedGroups(next);
+    setCollapsedGroups(next);
+  }, [allGroupNames]);
+
 
   const contextMenuItems = contextMenu
     ? [
@@ -918,6 +936,34 @@ export default function ConnectionList() {
       title="已保存的连接"
       onAdd={openNewConnectionForm}
       addButtonTitle="新建连接"
+      actions={
+        <>
+          <button
+            type="button"
+            onClick={expandAllGroups}
+            disabled={
+              allGroupNames.length === 0 || isFiltering || !hasCollapsedGroup
+            }
+            title="展开全部"
+            aria-label="展开全部"
+            className="pressable focus-ring flex h-6 w-6 items-center justify-center rounded-md text-fg-secondary hover:bg-state-soft hover:text-fg disabled:cursor-not-allowed disabled:opacity-40 disabled:hover:bg-transparent"
+          >
+            <ChevronsUpDown size={16} strokeWidth={1.5} />
+          </button>
+          <button
+            type="button"
+            onClick={collapseAllGroups}
+            disabled={
+              allGroupNames.length === 0 || isFiltering || allGroupsCollapsed
+            }
+            title="折叠全部"
+            aria-label="折叠全部"
+            className="pressable focus-ring flex h-6 w-6 items-center justify-center rounded-md text-fg-secondary hover:bg-state-soft hover:text-fg disabled:cursor-not-allowed disabled:opacity-40 disabled:hover:bg-transparent"
+          >
+            <ChevronsDownUp size={16} strokeWidth={1.5} />
+          </button>
+        </>
+      }
       searchQuery={searchQuery}
       onSearchChange={setSearchQuery}
       searchPlaceholder="搜索连接..."
