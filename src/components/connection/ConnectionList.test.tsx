@@ -557,3 +557,46 @@ describe('展开 / 折叠全部', () => {
     expect(button('折叠全部').disabled).toBe(true);
   });
 });
+
+describe('分组名搜索', () => {
+  function typeSearch(text: string) {
+    const input = document.querySelector<HTMLInputElement>(
+      'input[placeholder="搜索连接..."]',
+    );
+    if (!input) throw new Error('找不到搜索框');
+    const setter = Object.getOwnPropertyDescriptor(
+      HTMLInputElement.prototype,
+      'value',
+    )!.set!;
+    setter.call(input, text);
+    input.dispatchEvent(new Event('input', { bubbles: true }));
+  }
+
+  it('按分组名能匹配到组内连接（名称/主机/标签都不含该词）', () => {
+    // 名称 web-01、主机 10.0.0.1、无标签——只有 group「生产」含「生产」二字，
+    // 命中的话证明分组名参与了匹配，而不是蹭了别的字段。
+    mocks.connections = [
+      { ...PW_CONN, id: 'g1', name: 'web-01', host: '10.0.0.1', group: '生产' },
+      { ...KEY_CONN, id: 'g2', name: 'db-01', host: '10.0.0.2', group: '测试' },
+    ];
+
+    render();
+    act(() => typeSearch('生产'));
+
+    expect(document.body.textContent).toContain('web-01');
+    expect(document.body.textContent).not.toContain('db-01');
+  });
+
+  it('分组名与名称/标签可叠加命中，且互不相干的关键字仍过滤', () => {
+    mocks.connections = [
+      { ...PW_CONN, id: 'g1', name: 'nginx-web', host: '10.0.0.1', group: '生产' },
+      { ...PW_CONN, id: 'g2', name: 'redis-cache', host: '10.0.0.2', group: '生产', tags: ['缓存'] },
+    ];
+
+    render();
+    act(() => typeSearch('生产 nginx'));
+
+    expect(document.body.textContent).toContain('nginx-web');
+    expect(document.body.textContent).not.toContain('redis-cache');
+  });
+});

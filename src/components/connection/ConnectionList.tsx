@@ -220,12 +220,14 @@ export default function ConnectionList() {
     fetchConnections();
   }, [fetchConnections]);
 
-  // 搜索按空格分词，每个词都要命中（name / host / 标签任一即可），
-  // 例如「nginx 生产」= 名称含 nginx 且（名称/主机/标签）含生产。
+  // 搜索按空格分词，每个词都要命中（name / host / 标签 / 分组名任一即可），
+  // 例如「nginx 生产」= 名称含 nginx 且（名称/主机/标签/分组）含生产。
   const searchTerms = searchQuery.toLowerCase().split(/\s+/).filter(Boolean);
   const filteredConnections = connections.filter((c) => {
     if (searchTerms.length === 0) return true;
-    const haystack = [c.name, c.host, ...(c.tags ?? [])].map((s) => s.toLowerCase());
+    const haystack = [c.name, c.host, groupNameOf(c), ...(c.tags ?? [])].map((s) =>
+      s.toLowerCase(),
+    );
     return searchTerms.every((term) => haystack.some((field) => field.includes(term)));
   });
 
