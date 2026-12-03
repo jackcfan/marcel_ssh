@@ -35,9 +35,19 @@ export default function McpList() {
   }, [fetchServers]);
 
   const lowerQuery = query.toLowerCase();
-  const filtered = servers.filter(
-    (s) => s.name.toLowerCase().includes(lowerQuery) || s.url.toLowerCase().includes(lowerQuery),
-  );
+  const filtered = servers.filter((s) => {
+    const st = statuses[s.id];
+    const toolHit = (st?.tools ?? []).some(
+      (t) =>
+        t.name.toLowerCase().includes(lowerQuery) ||
+        t.description.toLowerCase().includes(lowerQuery),
+    );
+    return (
+      s.name.toLowerCase().includes(lowerQuery) ||
+      s.url.toLowerCase().includes(lowerQuery) ||
+      toolHit
+    );
+  });
   const enabledCount = servers.filter((s) => s.enabled).length;
 
   const handleSave = async (input: McpServerInput) => {
